@@ -60,6 +60,20 @@ export GDP_TEST_ALLOW_DB=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 - 채널 변경 후 PostgreSQL Outbox 재시도와 재선점을 확인하려면 `-k channel_change_releases_claim`을 추가한다. DB는 실제 Fixture와 독립 연결을 사용하고, Discord 응답과 발송은 Mock을 사용한다.
 - 각 테스트는 무작위 이름의 스키마에서 ORM 13개를 `create_all()`로 초기화한다. ORM 세션과 psycopg 연결은 해당 스키마만 검색한다. 종료 시 Fixture가 자신이 만든 테이블과 스키마를 정리한다. 이 절차는 Alembic 빈 DB 초기화 검증과 별개다.
 
+### Outbox 잠금 및 장애 복구
+
+Group A의 PostgreSQL 17 테스트 컨테이너와 접속 정보를 그대로 사용한다. 위 테스트 셸에서 다음 명령으로 Group B를 선택할 수 있다.
+
+```bash
+.venv/bin/python -B -m pytest -q -m integration tests/test_outbox_integration.py
+.venv/bin/python -B -m pytest -q tests/test_outbox_integration.py -k 'claim or waiting or reclaim'
+.venv/bin/python -B -m pytest -q tests/test_outbox_integration.py -k 'process_death or exhaustion'
+```
+
+잠금 대기 테스트는 PostgreSQL의 잠금 목록과 차단한 백엔드 PID를 확인한 후 DB 시각이 만료점을 넘으면 잠금을 해제한다. 대기가 관측되지 않으면 테스트용 DB의 부하, 역할의 잠금 관측 가능 여부, 연결·문장 제한 시간을 확인한다. 대기 관측까지 성공한 후 결과 저장이 허용되면 Worker의 소유권 검사 실패다.
+
+프로세스 종료 테스트는 Linux의 `fork`로 자신이 생성한 테스트 자식 프로세스만 종료한다. 자식이 선점 커밋 전, 커밋 후, 성공 기록 커밋 전 중 지정된 경계에 도달했다는 신호를 보낸 뒤 부모가 종료하고 독립 세션에서 복구를 확인한다. 커밋 직전 중단은 외부 테스트 트랜잭션과 savepoint로 제어한다. 만료 후 복구는 Fixture 행의 Lease를 앞당겨 확인한다.
+
 테스트 전용 셸에서 접속 정보를 제거하고 셸을 닫는다.
 
 ```bash
