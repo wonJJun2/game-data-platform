@@ -340,9 +340,9 @@ def defer_patch_notification(
     reason: str,
     delay_minutes: int = 60,
 ) -> bool:
-    """한국어 본문 미준비 작업을 나중에 다시 확인하도록 보류한다.
+    """아직 발송할 수 없는 작업을 나중에 다시 확인하도록 보류한다.
 
-    번역 미완료는 Discord API 발송 실패가 아니므로
+    Discord 발송을 시도하지 않았으므로
     delivery_attempt_count만 1 감소시켜 예산을 복구한다.
 
     attempt_count는 감소시키지 않아 Worker 선점 번호를 유지한다.

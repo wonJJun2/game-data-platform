@@ -3,10 +3,12 @@ from psycopg.rows import dict_row
 
 from game_data_platform.database import get_connection
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from game_data_platform.database import SessionLocal
-from game_data_platform.models import Game
+from game_data_platform.models import Game, GamePatch, GamePatchProcessing
+from game_data_platform.text_utils import clean_patch_content, make_content_hash
 
 from psycopg.types.json import Jsonb
 
@@ -1030,306 +1032,208 @@ def get_game_patch_for_processing(
         "summary_error": row[20],
     }
 
+_EMPTY_TRANSLATION = {
+    "translated_title": None,
+    "translated_content": None,
+    "translation_provider": None,
+    "translation_model": None,
+    "translation_prompt_version": None,
+    "translation_error": None,
+    "translated_at": None,
+}
+_EMPTY_SUMMARY = {
+    "summary": None,
+    "summary_provider": None,
+    "summary_model": None,
+    "summary_prompt_version": None,
+    "summary_error": None,
+    "summarized_at": None,
+}
+
+
+def _lock_current_patch_source(session, patch_id: int, expected_hash: str) -> bool:
+    # Synchronize with save_game_patch's upsert, even before processing is reset.
+    content = session.scalar(
+        select(GamePatch.content_text)
+        .where(GamePatch.id == patch_id)
+        .with_for_update()
+    )
+    cleaned_content = clean_patch_content(content)
+    return bool(cleaned_content) and make_content_hash(cleaned_content) == expected_hash
+
+
 def ensure_game_patch_processing(
     patch_id: int,
     target_language: str,
-    source_content_hash: str,
+    expected_source_content_hash: str,
     translation_status: str,
-) -> None:
-    query = """
-        INSERT INTO game_patch_processing (
-            patch_id,
-            target_language,
-            source_content_hash,
-            translation_status,
-            summary_status
+) -> bool:
+    statement = insert(GamePatchProcessing).values(
+        patch_id=patch_id,
+        target_language=target_language,
+        source_content_hash=expected_source_content_hash,
+        translation_status=translation_status,
+        summary_status="pending",
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[
+            GamePatchProcessing.patch_id,
+            GamePatchProcessing.target_language,
+        ],
+        set_={
+            "source_content_hash": statement.excluded.source_content_hash,
+            "translation_status": statement.excluded.translation_status,
+            "summary_status": "pending",
+            "updated_at": func.now(),
+            **_EMPTY_TRANSLATION,
+            **_EMPTY_SUMMARY,
+        },
+        where=GamePatchProcessing.source_content_hash.is_distinct_from(
+            statement.excluded.source_content_hash
+        ),
+    )
+
+    with SessionLocal.begin() as session:
+        if not _lock_current_patch_source(session, patch_id, expected_source_content_hash):
+            return False
+        session.execute(statement)
+
+    # A same-hash conflict is an intentional no-op, and the work may proceed.
+    return True
+
+
+def _update_patch_processing(
+    patch_id: int,
+    expected_hash: str,
+    *conditions,
+    **values,
+) -> bool:
+    statement = (
+        update(GamePatchProcessing)
+        .where(
+            GamePatchProcessing.patch_id == patch_id,
+            GamePatchProcessing.target_language == "ko",
+            GamePatchProcessing.source_content_hash == expected_hash,
+            *conditions,
         )
-        VALUES (
-            %s,
-            %s,
-            %s,
-            %s,
-            'pending'
-        )
+        .values(updated_at=func.now(), **values)
+        .returning(GamePatchProcessing.id)
+    )
 
-        ON CONFLICT (
-            patch_id,
-            target_language
-        )
+    with SessionLocal.begin() as session:
+        if not _lock_current_patch_source(session, patch_id, expected_hash):
+            return False
+        return session.execute(statement).scalar_one_or_none() is not None
 
-        DO UPDATE SET
-            source_content_hash =
-                EXCLUDED.source_content_hash,
-
-            translation_status =
-                EXCLUDED.translation_status,
-
-            translated_title = NULL,
-            translated_content = NULL,
-            translation_provider = NULL,
-            translation_model = NULL,
-            translation_prompt_version = NULL,
-            translation_error = NULL,
-            translated_at = NULL,
-
-            summary_status = 'pending',
-            summary = NULL,
-            summary_provider = NULL,
-            summary_model = NULL,
-            summary_prompt_version = NULL,
-            summary_error = NULL,
-            summarized_at = NULL,
-
-            updated_at = NOW()
-
-        WHERE
-            game_patch_processing.source_content_hash
-            IS DISTINCT FROM
-            EXCLUDED.source_content_hash
-    """
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    patch_id,
-                    target_language,
-                    source_content_hash,
-                    translation_status,
-                ),
-            )
-
-        conn.commit()
 
 def save_patch_translation(
     patch_id: int,
+    expected_source_content_hash: str,
     translated_title: str,
     translated_content: str,
     provider: str,
     model: str,
     prompt_version: str,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            translation_status = 'completed',
-            translated_title = %s,
-            translated_content = %s,
-            translation_provider = %s,
-            translation_model = %s,
-            translation_prompt_version = %s,
-            translation_error = NULL,
-            translated_at = NOW(),
-            updated_at = NOW()
-        WHERE
-            patch_id = %s
-            AND target_language = 'ko'
-    """
+) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        translation_status="completed",
+        translated_title=translated_title,
+        translated_content=translated_content,
+        translation_provider=provider,
+        translation_model=model,
+        translation_prompt_version=prompt_version,
+        translation_error=None,
+        translated_at=func.now(),
+    )
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    translated_title,
-                    translated_content,
-                    provider,
-                    model,
-                    prompt_version,
-                    patch_id,
-                ),
-            )
-
-        conn.commit()
 
 def save_patch_summary(
     patch_id: int,
+    expected_source_content_hash: str,
     summary: str,
     provider: str,
     model: str,
     prompt_version: str,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            summary_status = 'completed',
-            summary = %s,
-            summary_provider = %s,
-            summary_model = %s,
-            summary_prompt_version = %s,
-            summary_error = NULL,
-            summarized_at = NOW(),
-            updated_at = NOW()
-        WHERE
-            patch_id = %s
-            AND target_language = 'ko'
-    """
+) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        summary_status="completed",
+        summary=summary,
+        summary_provider=provider,
+        summary_model=model,
+        summary_prompt_version=prompt_version,
+        summary_error=None,
+        summarized_at=func.now(),
+    )
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    summary,
-                    provider,
-                    model,
-                    prompt_version,
-                    patch_id,
-                ),
-            )
 
-        conn.commit()
+def start_patch_translation(patch_id: int, expected_source_content_hash: str) -> bool:
+    # Keep usable same-source results while a forced or concurrent rerun is in flight.
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        translation_status=case(
+            (GamePatchProcessing.translation_status == "completed", "completed"),
+            else_="pending",
+        ),
+        translation_error=None,
+    )
 
-def start_patch_translation(
-    patch_id: int,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            translation_status = 'pending',
-            translated_title = NULL,
-            translated_content = NULL,
-            translation_provider = NULL,
-            translation_model = NULL,
-            translation_prompt_version = NULL,
-            translation_error = NULL,
-            translated_at = NULL,
-
-            summary_status = 'pending',
-            summary = NULL,
-            summary_provider = NULL,
-            summary_model = NULL,
-            summary_prompt_version = NULL,
-            summary_error = NULL,
-            summarized_at = NULL,
-
-            updated_at = NOW()
-
-        WHERE patch_id = %s
-          AND target_language = 'ko'
-    """
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (patch_id,),
-            )
-
-        conn.commit()
 
 def mark_patch_translation_failed(
     patch_id: int,
+    expected_source_content_hash: str,
     error: str,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            translation_status = 'failed',
-            translation_error = %s,
-            updated_at = NOW()
+) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        GamePatchProcessing.translation_status != "completed",
+        translation_status="failed",
+        translation_error=error[:4000],
+    )
 
-        WHERE patch_id = %s
-          AND target_language = 'ko'
-    """
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    error[:4000],
-                    patch_id,
-                ),
-            )
-
-        conn.commit()
 
 def mark_patch_translation_skipped(
     patch_id: int,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            translation_status = 'skipped',
-            translated_title = NULL,
-            translated_content = NULL,
-            translation_provider = NULL,
-            translation_model = NULL,
-            translation_prompt_version = NULL,
-            translation_error = NULL,
-            translated_at = NULL,
-            updated_at = NOW()
+    expected_source_content_hash: str,
+) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        translation_status="skipped",
+        **_EMPTY_TRANSLATION,
+    )
 
-        WHERE patch_id = %s
-          AND target_language = 'ko'
-    """
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (patch_id,),
-            )
-
-        conn.commit()
-
-def start_patch_summary(
-    patch_id: int,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            summary_status = 'pending',
-            summary = NULL,
-            summary_provider = NULL,
-            summary_model = NULL,
-            summary_prompt_version = NULL,
-            summary_error = NULL,
-            summarized_at = NULL,
-            updated_at = NOW()
-
-        WHERE patch_id = %s
-          AND target_language = 'ko'
-    """
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (patch_id,),
-            )
-
-        conn.commit()
+def start_patch_summary(patch_id: int, expected_source_content_hash: str) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        summary_status=case(
+            (GamePatchProcessing.summary_status == "completed", "completed"),
+            else_="pending",
+        ),
+        summary_error=None,
+    )
 
 
 def mark_patch_summary_failed(
     patch_id: int,
+    expected_source_content_hash: str,
     error: str,
-) -> None:
-    query = """
-        UPDATE game_patch_processing
-        SET
-            summary_status = 'failed',
-            summary_error = %s,
-            updated_at = NOW()
+) -> bool:
+    return _update_patch_processing(
+        patch_id,
+        expected_source_content_hash,
+        GamePatchProcessing.summary_status != "completed",
+        summary_status="failed",
+        summary_error=error[:4000],
+    )
 
-        WHERE patch_id = %s
-          AND target_language = 'ko'
-    """
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                query,
-                (
-                    error[:4000],
-                    patch_id,
-                ),
-            )
-
-        conn.commit()
 
 def _build_patch_viewer_filters(
     game_name: str | None = None,

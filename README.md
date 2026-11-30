@@ -36,7 +36,7 @@ Transactional Outbox는 패치 채널 알림과 가격 DM의 발송 요청과 �
 
 ## Discord 명령어
 
-봇은 `DISCORD_GUILD_ID`로 지정한 서버에 명령어를 등록합니다. 패치 채널과 구독을 관리하는 명령에는 서버 관리 권한이 필요합니다.
+봇은 `DISCORD_GUILD_ID`로 지정한 서버에 명령어를 등록합니다. 패치 채널과 구독을 관리하는 명령에는 서버 관리 권한이 필요합니다. 패치 알림을 받을 채널에는 봇의 채널 보기, 메시지 전송, 파일 첨부 권한이 필요합니다. 긴 패치 본문은 TXT로 첨부합니다.
 
 | 명령어 | 입력 옵션 | 동작 |
 | --- | --- | --- |
@@ -82,6 +82,8 @@ uv run uvicorn game_data_platform.api:app
 | `uv run game-data-price` | 활성 구독 게임 가격 수동 수집 및 목표 가격 판정. 조건 충족 시 DM 발송 작업 등록 |
 
 스키마 변경 이력은 `alembic/versions/`에 있습니다. 기존 DB 지원 도구는 `scripts/alembic_docker.sh`, ORM 테이블 생성 스크립트는 `scripts/init_db.py`에 있습니다. 빈 DB 초기화 절차 개선은 별도 작업으로 진행합니다.
+
+오프라인 테스트와 전용 PostgreSQL 17에서의 통합 테스트는 [테스트 가이드](docs/testing.md)를 참고하세요.
 
 ## 향후 계획
 

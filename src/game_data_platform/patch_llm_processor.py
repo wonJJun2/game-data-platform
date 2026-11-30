@@ -15,6 +15,7 @@ from game_data_platform.patch_prompts import (
 )
 from game_data_platform.storage import (
     ensure_game_patch_processing,
+    get_game_patch_for_processing,
     get_game_patches_for_processing,
     mark_patch_summary_failed,
     mark_patch_translation_failed,
@@ -23,9 +24,6 @@ from game_data_platform.storage import (
     save_patch_translation,
     start_patch_summary,
     start_patch_translation,
-    ensure_game_patch_processing,
-    get_game_patch_for_processing,
-    get_game_patches_for_processing,
 )
 from game_data_platform.text_utils import (
     clean_patch_content,
@@ -136,230 +134,121 @@ def needs_processing(
 
     return False
 
-def process_patch(
-    patch: dict,
-    client,
-    force: bool = False,
-) -> None:
+class _PatchProcessingSuperseded(Exception):
+    """The source changed or a competing job already saved a successful result."""
+
+
+def _require_current(updated: bool) -> None:
+    if not updated:
+        raise _PatchProcessingSuperseded
+
+
+def process_patch(patch: dict, client, force: bool = False) -> bool:
+    """Process a patch snapshot. Return False if it was superseded."""
+    try:
+        _process_patch(patch, client, force)
+    except _PatchProcessingSuperseded:
+        logger.info("patch_id=%s discarded superseded LLM work", patch["patch_id"])
+        return False
+    return True
+
+
+def _process_patch(patch: dict, client, force: bool) -> None:
     patch_id = patch["patch_id"]
-
-    source_language = normalize_language(
-        patch["source_language"]
-    )
-
-    cleaned_content = clean_patch_content(
-        patch["content_text"]
-    )
+    source_language = normalize_language(patch["source_language"])
+    cleaned_content = clean_patch_content(patch["content_text"])
 
     if not cleaned_content:
-        logger.warning(
-            "patch_id=%s empty content",
-            patch_id,
-        )
+        logger.warning("patch_id=%s empty content", patch_id)
         return
 
-    content_hash = make_content_hash(
-        cleaned_content
-    )
+    content_hash = make_content_hash(cleaned_content)
+    content_changed = patch["source_content_hash"] != content_hash
+    initial_translation_status = "skipped" if source_language == "ko" else "pending"
 
-    content_changed = (
-        patch["source_content_hash"]
-        != content_hash
-    )
-
-    initial_translation_status = (
-        "skipped"
-        if source_language == "ko"
-        else "pending"
-    )
-
-    ensure_game_patch_processing(
-        patch_id=patch_id,
-        target_language=TARGET_LANGUAGE,
-        source_content_hash=content_hash,
-        translation_status=(
-            initial_translation_status
-        ),
-    )
+    _require_current(ensure_game_patch_processing(
+        patch_id, TARGET_LANGUAGE, content_hash, initial_translation_status,
+    ))
 
     logger.info(
         "patch_id=%s game=%s language=%s",
-        patch_id,
-        patch["game_name"],
-        source_language,
+        patch_id, patch["game_name"], source_language,
     )
-
     translation_reran = False
 
-    # ---------------------------------
-    # Korean source
-    # ---------------------------------
-
     if source_language == "ko":
-        if (
-            force
-            or content_changed
-            or patch["translation_status"]
-            != "skipped"
-        ):
-            mark_patch_translation_skipped(
-                patch_id
-            )
+        if force or content_changed or patch["translation_status"] != "skipped":
+            _require_current(mark_patch_translation_skipped(patch_id, content_hash))
 
         korean_title = patch["title"]
         korean_content = cleaned_content
-
-    # ---------------------------------
-    # English source
-    # ---------------------------------
 
     elif source_language == "en":
         translation_needed = (
             force
             or content_changed
-            or patch["translation_status"]
-            != "completed"
-            or patch[
-                "translation_prompt_version"
-            ]
-            != TRANSLATION_PROMPT_VERSION
+            or patch["translation_status"] != "completed"
+            or patch["translation_prompt_version"] != TRANSLATION_PROMPT_VERSION
             or not patch["translated_content"]
             or not patch["translated_title"]
         )
 
         if translation_needed:
-            logger.info(
-                "patch_id=%s translating",
-                patch_id,
-            )
-
-            start_patch_translation(
-                patch_id
-            )
+            logger.info("patch_id=%s translating", patch_id)
+            _require_current(start_patch_translation(patch_id, content_hash))
 
             try:
                 response = client.generate(
                     build_translation_prompt(
-                        game_name=patch[
-                            "game_name"
-                        ],
+                        game_name=patch["game_name"],
                         title=patch["title"],
                         content=cleaned_content,
                     ),
-                    system_instruction=(
-                        TRANSLATION_SYSTEM_INSTRUCTION
-                    ),
+                    system_instruction=TRANSLATION_SYSTEM_INSTRUCTION,
                 )
-
-                (
-                    translated_title,
-                    translated_content,
-                ) = parse_translation_response(
-                    response
-                )
-
-                save_patch_translation(
-                    patch_id=patch_id,
-                    translated_title=(
-                        translated_title
-                    ),
-                    translated_content=(
-                        translated_content
-                    ),
-                    provider=client.provider,
-                    model=client.model,
-                    prompt_version=(
-                        TRANSLATION_PROMPT_VERSION
-                    ),
-                )
-
-                korean_title = (
-                    translated_title
-                )
-
-                korean_content = (
-                    translated_content
-                )
-
-                translation_reran = True
-
+                korean_title, korean_content = parse_translation_response(response)
             except Exception as exc:
-                logger.exception(
-                    "patch_id=%s "
-                    "translation failed",
-                    patch_id,
-                )
-
-                mark_patch_translation_failed(
-                    patch_id=patch_id,
-                    error=str(exc),
-                )
-
+                _require_current(mark_patch_translation_failed(
+                    patch_id, content_hash, str(exc),
+                ))
+                logger.exception("patch_id=%s translation failed", patch_id)
                 return
 
+            _require_current(save_patch_translation(
+                patch_id=patch_id,
+                expected_source_content_hash=content_hash,
+                translated_title=korean_title,
+                translated_content=korean_content,
+                provider=client.provider,
+                model=client.model,
+                prompt_version=TRANSLATION_PROMPT_VERSION,
+            ))
+            translation_reran = True
+
         else:
-            korean_title = (
-                patch["translated_title"]
-            )
-
-            korean_content = (
-                patch["translated_content"]
-            )
-
-    # ---------------------------------
-    # Unsupported language
-    # ---------------------------------
+            korean_title = patch["translated_title"]
+            korean_content = patch["translated_content"]
 
     else:
-        error = (
-            "Unsupported source language: "
-            f"{patch['source_language']}"
-        )
-
-        logger.error(
-            "patch_id=%s %s",
-            patch_id,
-            error,
-        )
-
-        mark_patch_translation_failed(
-            patch_id=patch_id,
-            error=error,
-        )
-
+        error = f"Unsupported source language: {patch['source_language']}"
+        _require_current(mark_patch_translation_failed(patch_id, content_hash, error))
+        logger.error("patch_id=%s %s", patch_id, error)
         return
-
-    # ---------------------------------
-    # Summary
-    # ---------------------------------
 
     summary_needed = (
         force
         or content_changed
         or translation_reran
-        or patch["summary_status"]
-        != "completed"
-        or patch[
-            "summary_prompt_version"
-        ]
-        != SUMMARY_PROMPT_VERSION
+        or patch["summary_status"] != "completed"
+        or patch["summary_prompt_version"] != SUMMARY_PROMPT_VERSION
     )
 
     if not summary_needed:
-        logger.info(
-            "patch_id=%s already processed",
-            patch_id,
-        )
+        logger.info("patch_id=%s already processed", patch_id)
         return
 
-    logger.info(
-        "patch_id=%s summarizing",
-        patch_id,
-    )
-
-    start_patch_summary(
-        patch_id
-    )
+    logger.info("patch_id=%s summarizing", patch_id)
+    _require_current(start_patch_summary(patch_id, content_hash))
 
     try:
         summary = client.generate(
@@ -368,36 +257,23 @@ def process_patch(
                 title=korean_title,
                 content=korean_content,
             ),
-            system_instruction=(
-                SUMMARY_SYSTEM_INSTRUCTION
-            ),
+            system_instruction=SUMMARY_SYSTEM_INSTRUCTION,
         )
-
-        save_patch_summary(
-            patch_id=patch_id,
-            summary=summary,
-            provider=client.provider,
-            model=client.model,
-            prompt_version=(
-                SUMMARY_PROMPT_VERSION
-            ),
-        )
-
-        logger.info(
-            "patch_id=%s completed",
-            patch_id,
-        )
-
     except Exception as exc:
-        logger.exception(
-            "patch_id=%s summary failed",
-            patch_id,
-        )
+        _require_current(mark_patch_summary_failed(patch_id, content_hash, str(exc)))
+        logger.exception("patch_id=%s summary failed", patch_id)
+        return
 
-        mark_patch_summary_failed(
-            patch_id=patch_id,
-            error=str(exc),
-        )
+    _require_current(save_patch_summary(
+        patch_id=patch_id,
+        expected_source_content_hash=content_hash,
+        summary=summary,
+        provider=client.provider,
+        model=client.model,
+        prompt_version=SUMMARY_PROMPT_VERSION,
+    ))
+    logger.info("patch_id=%s completed", patch_id)
+
 
 def process_patch_by_id(
     patch_id: int,
@@ -424,15 +300,11 @@ def process_patch_by_id(
 
     client = create_llm_client()
 
-    process_patch(
-        patch=patch,
-        client=client,
-        force=force,
-    )
+    current = process_patch(patch=patch, client=client, force=force)
 
     return {
         "patch_id": patch_id,
-        "status": "processed",
+        "status": "processed" if current else "superseded",
     }
 
 def run_patch_llm_processing(
