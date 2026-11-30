@@ -81,7 +81,7 @@ def test_external_failures_do_not_skip_backlog_stages(monkeypatch, steam_results
     monkeypatch.setattr(pipeline, "process_patch_detection", Mock(return_value={"total": 1}))
     monkeypatch.setattr(pipeline, "collect_pubg_patch_notes", Mock(return_value={"candidates": 1, "failed": int(not pubg_ok)}))
     monkeypatch.setattr(pipeline, "collect_overwatch_patch_notes", Mock(return_value={
-        "locales": list(ow_ok), "failed": ow_ok.count(False),
+        "locales": list(ow_ok), "failed": ow_ok.count(False), "fetched": 0,
     }))
     monkeypatch.setattr(pipeline, "sync_game_patches", Mock(return_value={"total_synced": 1}))
     monkeypatch.setattr(pipeline, "run_patch_llm_processing", Mock(return_value={"processed": 1, "failed": 0}))
@@ -102,7 +102,7 @@ def test_overwatch_locale_fetch_isolated_from_other_locale(monkeypatch, locale):
     def fetch(requested):
         if requested == locale:
             raise httpx.ReadTimeout("private response")
-        return [{"locale": requested}]
+        return [{"locale": requested, "content_text": "본문"}]
 
     monkeypatch.setattr(overwatch, "get_patch_notes", fetch)
     save = Mock(return_value=True)
@@ -125,7 +125,7 @@ def test_official_storage_failures_are_not_fetch_failures(monkeypatch, collector
         ]))
         monkeypatch.setattr(pubg, "find_pubg_news_url", Mock(return_value="https://example.test"))
         monkeypatch.setattr(pubg, "is_pubg_patch_title", Mock(return_value=True))
-    monkeypatch.setattr(collector, fetch, Mock(return_value={"title": "patch"} if collector is pubg else [{}]))
+    monkeypatch.setattr(collector, fetch, Mock(return_value={"title": "patch"} if collector is pubg else [{"content_text": "본문"}]))
     monkeypatch.setattr(collector, save, Mock(side_effect=psycopg.OperationalError("write failed")))
     with pytest.raises(psycopg.OperationalError):
         call()
@@ -151,7 +151,7 @@ def test_llm_counts_individual_error_and_continues(monkeypatch, error_type):
     assert llm.run_patch_llm_processing(process_limit=2) == {
         "processed": 2, "succeeded": 1, "failed": 1, "superseded": 0,
     }
-    assert llm.mark_patch_summary_failed.call_args.args[-1] == error_type.__name__
+    assert llm.mark_patch_summary_failed.call_args.args[2] == error_type.__name__
     assert llm.save_patch_summary.call_args.kwargs["patch_id"] == 2
 
 
@@ -312,3 +312,65 @@ def test_partial_pipeline_recovers_backlog_and_is_idempotent(isolated_postgres, 
     with db.sessions() as session:
         for table in (SteamNews, SteamNewsPatchDetection, GamePatch, DiscordPatchNotificationOutbox):
             assert session.scalar(select(func.count()).select_from(table)) == 1
+
+
+def _overwatch_html(first_body, second_body):
+    def article(day, body):
+        section = "" if body is None else f'<section class="PatchNotes-section">{body}</section>'
+        return (f'<div class="PatchNotes-patch"><a class="anchor" id="patch-2026-01-0{day}"></a>'
+                f'<h2 class="PatchNotes-patchTitle">제목</h2><p class="PatchNotes-labels">패치</p>'
+                f'{section}</div>')
+    return article(1, first_body) + article(2, second_body)
+
+
+@pytest.mark.parametrize("bad_body", [None, "   "])
+def test_overwatch_partial_html_skips_only_invalid_patch(monkeypatch, bad_body):
+    from game_data_platform import overwatch as parser
+
+    response = Mock(text=_overwatch_html(bad_body, "정상 본문"))
+    monkeypatch.setattr(parser.httpx, "get", Mock(return_value=response))
+    save = Mock(return_value=True)
+    monkeypatch.setattr(overwatch, "save_overwatch_patch_note", save)
+    result = overwatch.collect_overwatch_patch_notes()
+    assert result["failed"] == 2 and result["inserted"] == 2
+    assert all(r["status"] == "partial" and r["invalid"] == 1 for r in result["locales"])
+    assert [c.args[0]["content_text"] for c in save.call_args_list] == ["정상 본문"] * 2
+
+
+@pytest.mark.integration
+def test_overwatch_invalid_rescrape_preserves_existing_rows(isolated_postgres, monkeypatch):
+    from game_data_platform import overwatch as parser
+    from game_data_platform.models import OverwatchPatchNote
+
+    monkeypatch.setattr(storage, "get_connection", isolated_postgres.connect)
+    response = Mock(text=_overwatch_html("기존 정상 본문", "이전 본문"))
+    monkeypatch.setattr(parser.httpx, "get", Mock(return_value=response))
+    assert overwatch.collect_overwatch_patch_notes()["inserted"] == 4
+    response.text = _overwatch_html(None, "갱신된 본문")
+    result = overwatch.collect_overwatch_patch_notes()
+    assert result["inserted"] == result["failed"] == 2
+    with isolated_postgres.sessions() as session:
+        rows = session.scalars(select(OverwatchPatchNote)).all()
+        assert len(rows) == 4
+        assert all(r.content_text == ("기존 정상 본문" if r.source_patch_id.endswith("01")
+                                      else "갱신된 본문") for r in rows)
+
+
+def test_partial_overwatch_locale_counts_as_collected_during_other_outages(monkeypatch):
+    monkeypatch.setattr(pipeline, "get_games", Mock(return_value=[{}]))
+    monkeypatch.setattr(pipeline, "collect_news", Mock(return_value=[{"status": "failed"}]))
+    monkeypatch.setattr(pipeline, "process_patch_detection", Mock())
+    monkeypatch.setattr(pipeline, "collect_pubg_patch_notes", Mock(return_value={"failed": 1, "candidates": 1}))
+    monkeypatch.setattr(pipeline, "collect_overwatch_patch_notes", Mock(return_value={
+        "locales": [{"status": "partial"}, {"status": "failed"}], "fetched": 1, "failed": 2,
+    }))
+    monkeypatch.setattr(pipeline, "sync_game_patches", Mock())
+    monkeypatch.setattr(pipeline, "run_patch_llm_processing", Mock(return_value={"failed": 0}))
+    result = pipeline.run_patch_pipeline(llm_process_limit=6)
+    assert result["status"] == result["collection_status"] == "partial"
+    assert result["collection_failures"]["overwatch"] == 2
+
+
+def test_storage_rejects_blank_overwatch_body_before_upsert():
+    with pytest.raises(ValueError, match="Empty Overwatch patch body"):
+        storage.save_overwatch_patch_note({"content_text": " \n\t"})

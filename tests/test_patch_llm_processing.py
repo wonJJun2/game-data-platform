@@ -27,11 +27,11 @@ def processing_session(monkeypatch):
 @pytest.mark.parametrize(("name", "args", "state", "keep_success"), [
     ("start_patch_translation", (), "translation_status", True),
     ("save_patch_translation", ("제목", "번역", "provider", "model", "v1"), "translation_status", False),
-    ("mark_patch_translation_failed", ("error",), "translation_status", True),
+    ("mark_patch_translation_failed", ("error", None), "translation_status", True),
     ("mark_patch_translation_skipped", (), "translation_status", False),
-    ("start_patch_summary", (), "summary_status", True),
-    ("save_patch_summary", ("요약", "provider", "model", "v1"), "summary_status", False),
-    ("mark_patch_summary_failed", ("error",), "summary_status", True),
+    ("start_patch_summary", (None,), "summary_status", True),
+    ("save_patch_summary", ("요약", "provider", "model", "v1", None), "summary_status", False),
+    ("mark_patch_summary_failed", ("error", None, None), "summary_status", True),
 ])
 def test_processing_writes_require_both_hashes(
     processing_session, name, args, state, keep_success,
@@ -190,3 +190,138 @@ def test_web_background_and_automatic_pipeline_use_guarded_processor(
         "processed": 1, "succeeded": 0, "failed": 0, "superseded": 1,
     }
     assert client.generate.call_count == 2
+
+
+@pytest.mark.parametrize("response", [
+    "<TITLE> </TITLE><CONTENT>본문</CONTENT>", "<TITLE>제목</TITLE><CONTENT>\n</CONTENT>",
+    "TITLE:   \nCONTENT: 본문", "TITLE: 제목\nCONTENT:   ",
+])
+@pytest.mark.parametrize("rerun", [False, True])
+def test_empty_translation_fails_before_summary(patch_snapshot, processor_writes, monkeypatch, response, rerun):
+    from game_data_platform.patch_prompts import parse_translation_response
+
+    monkeypatch.setattr(processor, "parse_translation_response", parse_translation_response)
+    if rerun:
+        patch_snapshot.update(translation_status="completed", translated_title="제목", translated_content="기존")
+    client = Mock()
+    client.generate.return_value = response
+    assert processor._process_patch_result(patch_snapshot, client, force=rerun) == "failed"
+    client.generate.assert_called_once()
+    processor_writes["mark_patch_translation_failed"].assert_called_once()
+    processor_writes["save_patch_translation"].assert_not_called()
+    processor_writes["start_patch_summary"].assert_not_called()
+
+
+@pytest.mark.parametrize("reply, outcome", [(" \n", "failed"), (" 새 요약 ", "succeeded")])
+def test_completed_blank_summary_is_selected_and_actually_retried(patch_snapshot, processor_writes, reply, outcome):
+    patch_snapshot.update(source_language="ko", translation_status="skipped", summary=" \t",
+                          summary_status="completed", summary_prompt_version=processor.SUMMARY_PROMPT_VERSION)
+    client = Mock()
+    client.generate.return_value = reply
+    assert processor.needs_processing(patch_snapshot)
+    assert processor._process_patch_result(patch_snapshot, client) == outcome
+    client.generate.assert_called_once()
+    if outcome == "failed":
+        processor_writes["mark_patch_summary_failed"].assert_called_once()
+        processor_writes["save_patch_summary"].assert_not_called()
+    else:
+        assert processor_writes["save_patch_summary"].call_args.kwargs["summary"] == "새 요약"
+
+
+@pytest.mark.parametrize("code, failures, attempts, succeeds", [
+    (429, 1, 2, True), (429, 3, 3, False), (400, 1, 1, False),
+])
+def test_gemini_quota_uses_sdk_error_and_single_retry_budget(monkeypatch, code, failures, attempts, succeeds):
+    from google.genai.errors import ClientError
+    from game_data_platform.llm import gemini
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("LLM_MODEL", "test")
+    monkeypatch.setenv("LLM_MIN_REQUEST_INTERVAL_SECONDS", "0")
+    sdk = Mock()
+    monkeypatch.setattr(gemini.genai, "Client", sdk)
+    sleep = Mock()
+    monkeypatch.setattr(gemini.time, "sleep", sleep)
+    client = gemini.GeminiClient()
+    assert 429 not in sdk.call_args.kwargs["http_options"].retry_options.http_status_codes
+    error = ClientError(code, {"error": {"message": "Please retry in 2s"}})
+    generate = sdk.return_value.models.generate_content
+    generate.side_effect = [error] * failures + [SimpleNamespace(text="성공")]
+    if succeeds:
+        assert client.generate("test") == "성공"
+    else:
+        with pytest.raises(processor.LLM_REQUEST_ERRORS) as raised:
+            client.generate("test")
+        assert raised.value is error
+    assert generate.call_count == attempts
+    assert [c.args for c in sleep.call_args_list] == [(3.0,)] * (attempts - 1)
+
+
+@pytest.mark.parametrize("operation", ["start", "save", "fail"])
+def test_summary_writes_match_actual_translation_input(processing_session, operation):
+    translation = ("현재 제목", "현재 번역")
+    if operation == "start":
+        storage.start_patch_summary(7, SOURCE_HASH, translation)
+    elif operation == "save":
+        storage.save_patch_summary(7, SOURCE_HASH, "요약", "test", "test", "v1", translation)
+    else:
+        storage.mark_patch_summary_failed(7, SOURCE_HASH, "timeout", None, translation)
+    sql = str(processing_session.execute.call_args.args[0].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
+    ))
+    where = sql.split(" WHERE ")[1]
+    assert "translation_status = 'completed'" in where
+    assert "translated_title = '현재 제목'" in where
+    assert "translated_content = '현재 번역'" in where
+
+
+def test_quota_exhaustion_is_counted_as_current_request_failure(patch_snapshot, processor_writes, monkeypatch):
+    from google.genai.errors import ClientError
+
+    client = Mock()
+    client.generate.side_effect = ClientError(429, {"error": {"message": "quota"}})
+    monkeypatch.setattr(processor, "create_llm_client", lambda: client)
+    monkeypatch.setattr(processor, "get_game_patches_for_processing", Mock(return_value=[patch_snapshot]))
+    assert processor.run_patch_llm_processing(process_limit=6) == {
+        "processed": 1, "succeeded": 0, "failed": 1, "superseded": 0,
+    }
+    assert processor_writes["mark_patch_translation_failed"].call_args.args[2] == "ClientError"
+    processor_writes["start_patch_summary"].assert_not_called()
+
+
+def test_bounded_scan_finishes_selection_before_moving_retries(monkeypatch):
+    # Emulate ordered pages. Processing an item moves its last-attempt time
+    # to the back, so interleaving OFFSET reads with writes would skip work.
+    waiting = list(range(7, 0, -1))
+    attempted = []
+
+    def page(*, limit, offset, prioritize_waiting):
+        assert prioritize_waiting
+        return [{"patch_id": i} for i in waiting[offset:offset + limit]]
+
+    def attempt(patch, client):
+        patch_id = patch["patch_id"]
+        attempted.append(patch_id)
+        waiting.remove(patch_id)
+        if patch_id == 1:
+            return "succeeded"
+        waiting.append(patch_id)
+        return "failed"
+
+    monkeypatch.setattr(processor, "get_game_patches_for_processing", page)
+    monkeypatch.setattr(processor, "needs_processing", lambda patch: True)
+    monkeypatch.setattr(processor, "_process_patch_result", attempt)
+    monkeypatch.setattr(processor, "create_llm_client", Mock())
+    assert processor.run_patch_llm_processing(6, 2)["failed"] == 6
+    assert processor.run_patch_llm_processing(6, 2)["succeeded"] == 1
+    assert attempted == [7, 6, 5, 4, 3, 2, 1, 7, 6, 5, 4, 3]
+
+
+@pytest.mark.parametrize("operation, args", [
+    (storage.save_patch_translation, (7, SOURCE_HASH, " ", "본문", "p", "m", "v1")),
+    (storage.save_patch_translation, (7, SOURCE_HASH, "제목", "\n", "p", "m", "v1")),
+    (storage.save_patch_summary, (7, SOURCE_HASH, "\t", "p", "m", "v1", None)),
+])
+def test_storage_rejects_empty_llm_success_before_transaction(operation, args):
+    with pytest.raises(ValueError, match="Empty"):
+        operation(*args)

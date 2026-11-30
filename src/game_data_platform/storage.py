@@ -3,7 +3,7 @@ from psycopg.rows import dict_row
 
 from game_data_platform.database import get_connection
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from game_data_platform.database import SessionLocal
@@ -62,6 +62,14 @@ def get_steam_news_anchor(game_id: int) -> tuple[datetime, set[str]] | None:
 
 
 def save_steam_news(data: dict) -> bool:
+    return bool(save_steam_news_batch(data["app_id"], [data]))
+
+
+def save_steam_news_batch(app_id: int, records: list[dict]) -> int:
+    """Commit one game's entire fetched batch, or roll it back on any error."""
+    if not records:
+        return 0
+
     with get_connection() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -70,19 +78,19 @@ def save_steam_news(data: dict) -> bool:
                 FROM games
                 WHERE steam_app_id = %s
                 """,
-                (data["app_id"],),
+                (app_id,),
             )
 
             row = cursor.fetchone()
 
             if row is None:
                 raise ValueError(
-                    f"등록되지 않은 Steam app_id입니다: {data['app_id']}"
+                    f"등록되지 않은 Steam app_id입니다: {app_id}"
                 )
 
             game_id = row[0]
 
-            cursor.execute(
+            cursor.executemany(
                 """
                 INSERT INTO steam_news (
                     game_id,
@@ -106,9 +114,8 @@ def save_steam_news(data: dict) -> bool:
                 )
                 ON CONFLICT (game_id, steam_gid)
                 DO NOTHING
-                RETURNING id
                 """,
-                (
+                [(
                     game_id,
                     data["steam_gid"],
                     data["title"],
@@ -122,12 +129,10 @@ def save_steam_news(data: dict) -> bool:
                     data["published_at"],
                     Jsonb(data.get("tags", [])),
                     data["collected_at"],
-                ),
+                ) for data in records],
             )
 
-            inserted = cursor.fetchone()
-
-            return inserted is not None
+            return cursor.rowcount
 
 def get_undetected_steam_news(
     detector_version: str,
@@ -206,6 +211,8 @@ def save_patch_detection(
 def save_overwatch_patch_note(
     data: dict,
 ) -> bool:
+    if not data["content_text"].strip():
+        raise ValueError("Empty Overwatch patch body")
     query = """
         INSERT INTO overwatch_patch_notes (
             source_patch_id,
@@ -880,8 +887,13 @@ def get_current_game_price(
 def get_game_patches_for_processing(
     limit: int = 20,
     offset: int = 0,
+    *,
+    prioritize_waiting: bool = False,
 ) -> list[dict]:
-    query = """
+    order = "gp.source_date DESC NULLS LAST, gp.id DESC"
+    if prioritize_waiting:
+        order = "COALESCE(gpp.updated_at, gp.synced_at), gp.id DESC"
+    query = f"""
         SELECT
             gp.id,
             gp.game_id,
@@ -906,7 +918,9 @@ def get_game_patches_for_processing(
             gpp.summary_provider,
             gpp.summary_model,
             gpp.summary_prompt_version,
-            gpp.summary_error
+            gpp.summary_error,
+            gpp.translated_at,
+            gpp.summarized_at
 
         FROM game_patches gp
 
@@ -917,9 +931,7 @@ def get_game_patches_for_processing(
             ON gpp.patch_id = gp.id
             AND gpp.target_language = 'ko'
 
-        ORDER BY
-            gp.source_date DESC NULLS LAST,
-            gp.id DESC
+        ORDER BY {order}
 
         LIMIT %s
         OFFSET %s
@@ -962,6 +974,8 @@ def get_game_patches_for_processing(
             "summary_model": row[18],
             "summary_prompt_version": row[19],
             "summary_error": row[20],
+            "translated_at": row[21],
+            "summarized_at": row[22],
         }
         for row in rows
     ]
@@ -994,7 +1008,9 @@ def get_game_patch_for_processing(
             gpp.summary_provider,
             gpp.summary_model,
             gpp.summary_prompt_version,
-            gpp.summary_error
+            gpp.summary_error,
+            gpp.translated_at,
+            gpp.summarized_at
 
         FROM game_patches gp
 
@@ -1044,6 +1060,8 @@ def get_game_patch_for_processing(
         "summary_model": row[18],
         "summary_prompt_version": row[19],
         "summary_error": row[20],
+        "translated_at": row[21],
+        "summarized_at": row[22],
     }
 
 _EMPTY_TRANSLATION = {
@@ -1140,6 +1158,24 @@ def _update_patch_processing(
         return session.execute(statement).scalar_one_or_none() is not None
 
 
+def _invalidate_summary_if(changed):
+    """Invalidate derived fields in the same UPDATE that replaces their input."""
+    empty = {**_EMPTY_SUMMARY, "summary_status": "pending"}
+    return {
+        field: case((changed, value), else_=getattr(GamePatchProcessing, field))
+        for field, value in empty.items()
+    }
+
+
+def _summary_input_matches(translation: tuple[str, str] | None):
+    row = GamePatchProcessing
+    if translation is None:
+        return row.translation_status == "skipped"
+    title, body = translation
+    return and_(row.translation_status == "completed", row.translated_title == title,
+                row.translated_content == body)
+
+
 def save_patch_translation(
     patch_id: int,
     expected_source_content_hash: str,
@@ -1149,6 +1185,8 @@ def save_patch_translation(
     model: str,
     prompt_version: str,
 ) -> bool:
+    if not translated_title.strip() or not translated_content.strip():
+        raise ValueError("Empty translation title or content")
     return _update_patch_processing(
         patch_id,
         expected_source_content_hash,
@@ -1160,6 +1198,11 @@ def save_patch_translation(
         translation_prompt_version=prompt_version,
         translation_error=None,
         translated_at=func.now(),
+        **_invalidate_summary_if(or_(
+            GamePatchProcessing.translation_status != "completed",
+            GamePatchProcessing.translated_title.is_distinct_from(translated_title),
+            GamePatchProcessing.translated_content.is_distinct_from(translated_content),
+        )),
     )
 
 
@@ -1170,10 +1213,14 @@ def save_patch_summary(
     provider: str,
     model: str,
     prompt_version: str,
+    expected_translation: tuple[str, str] | None,
 ) -> bool:
+    if not summary.strip():
+        raise ValueError("Empty patch summary")
     return _update_patch_processing(
         patch_id,
         expected_source_content_hash,
+        _summary_input_matches(expected_translation),
         summary_status="completed",
         summary=summary,
         summary_provider=provider,
@@ -1197,17 +1244,31 @@ def start_patch_translation(patch_id: int, expected_source_content_hash: str) ->
     )
 
 
-def mark_patch_translation_failed(
-    patch_id: int,
-    expected_source_content_hash: str,
-    error: str,
-) -> bool:
+def _record_llm_failure(patch_id, source_hash, reason, status, error, saved_at,
+                        previous_success_at, valid_result, *input_conditions):
+    # A newer success supersedes this attempt. An existing success from before
+    # the request remains usable, but the request itself still counts as failed.
+    keep = and_(status == "completed", valid_result)
     return _update_patch_processing(
-        patch_id,
-        expected_source_content_hash,
-        GamePatchProcessing.translation_status != "completed",
-        translation_status="failed",
-        translation_error=error[:4000],
+        patch_id, source_hash, *input_conditions,
+        or_(status != "completed", saved_at.is_not_distinct_from(previous_success_at)),
+        **{
+            status.key: case((keep, status), else_="failed"),
+            error.key: case((keep, error), else_=reason[:4000]),
+        },
+    )
+
+
+def mark_patch_translation_failed(
+    patch_id: int, expected_source_content_hash: str, error: str,
+    previous_success_at: datetime | None,
+) -> bool:
+    row = GamePatchProcessing
+    return _record_llm_failure(
+        patch_id, expected_source_content_hash, error, row.translation_status,
+        row.translation_error, row.translated_at, previous_success_at,
+        and_(row.translated_title.bool_op("~")("[^[:space:]]"),
+             row.translated_content.bool_op("~")("[^[:space:]]")),
     )
 
 
@@ -1219,14 +1280,18 @@ def mark_patch_translation_skipped(
         patch_id,
         expected_source_content_hash,
         translation_status="skipped",
+        **_invalidate_summary_if(GamePatchProcessing.translation_status != "skipped"),
         **_EMPTY_TRANSLATION,
     )
 
 
-def start_patch_summary(patch_id: int, expected_source_content_hash: str) -> bool:
+def start_patch_summary(
+    patch_id: int, expected_source_content_hash: str, expected_translation: tuple[str, str] | None,
+) -> bool:
     return _update_patch_processing(
         patch_id,
         expected_source_content_hash,
+        _summary_input_matches(expected_translation),
         summary_status=case(
             (GamePatchProcessing.summary_status == "completed", "completed"),
             else_="pending",
@@ -1236,16 +1301,14 @@ def start_patch_summary(patch_id: int, expected_source_content_hash: str) -> boo
 
 
 def mark_patch_summary_failed(
-    patch_id: int,
-    expected_source_content_hash: str,
-    error: str,
+    patch_id: int, expected_source_content_hash: str, error: str,
+    previous_success_at: datetime | None, expected_translation: tuple[str, str] | None,
 ) -> bool:
-    return _update_patch_processing(
-        patch_id,
-        expected_source_content_hash,
-        GamePatchProcessing.summary_status != "completed",
-        summary_status="failed",
-        summary_error=error[:4000],
+    row = GamePatchProcessing
+    return _record_llm_failure(
+        patch_id, expected_source_content_hash, error, row.summary_status,
+        row.summary_error, row.summarized_at, previous_success_at,
+        row.summary.bool_op("~")("[^[:space:]]"), _summary_input_matches(expected_translation),
     )
 
 

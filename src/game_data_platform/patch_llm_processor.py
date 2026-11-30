@@ -1,5 +1,6 @@
 import logging
 import os
+from itertools import islice
 
 import httpx
 from google.auth.exceptions import GoogleAuthError
@@ -69,6 +70,15 @@ def normalize_language(
 
     return value
 
+
+def _summary_needed(patch: dict) -> bool:
+    return (
+        patch["summary_status"] != "completed"
+        or patch["summary_prompt_version"] != SUMMARY_PROMPT_VERSION
+        or not (patch["summary"] or "").strip()
+    )
+
+
 def needs_processing(
     patch: dict,
 ) -> bool:
@@ -122,10 +132,10 @@ def needs_processing(
         ):
             return True
 
-        if not patch["translated_title"]:
+        if not (patch["translated_title"] or "").strip():
             return True
 
-        if not patch["translated_content"]:
+        if not (patch["translated_content"] or "").strip():
             return True
 
     else:
@@ -137,19 +147,8 @@ def needs_processing(
     # Summary 상태 확인
     # -----------------------------
 
-    if patch["summary_status"] != "completed":
-        return True
+    return _summary_needed(patch)
 
-    if (
-        patch["summary_prompt_version"]
-        != SUMMARY_PROMPT_VERSION
-    ):
-        return True
-
-    if not patch["summary"]:
-        return True
-
-    return False
 
 class _PatchProcessingSuperseded(Exception):
     """The source changed or a competing job already saved a successful result."""
@@ -210,8 +209,8 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
             or content_changed
             or patch["translation_status"] != "completed"
             or patch["translation_prompt_version"] != TRANSLATION_PROMPT_VERSION
-            or not patch["translated_content"]
-            or not patch["translated_title"]
+            or not (patch["translated_content"] or "").strip()
+            or not (patch["translated_title"] or "").strip()
         )
 
         if translation_needed:
@@ -230,7 +229,9 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
                 korean_title, korean_content = parse_translation_response(response)
             except LLM_REQUEST_ERRORS as exc:
                 reason = type(exc).__name__
-                _require_current(mark_patch_translation_failed(patch_id, content_hash, reason))
+                _require_current(mark_patch_translation_failed(
+                    patch_id, content_hash, reason, patch.get("translated_at"),
+                ))
                 logger.warning("patch_id=%s translation failed (%s)", patch_id, reason)
                 return False
 
@@ -251,7 +252,9 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
 
     else:
         error = f"Unsupported source language: {patch['source_language']}"
-        _require_current(mark_patch_translation_failed(patch_id, content_hash, error))
+        _require_current(mark_patch_translation_failed(
+            patch_id, content_hash, error, patch.get("translated_at"),
+        ))
         logger.error("patch_id=%s %s", patch_id, error)
         return False
 
@@ -259,8 +262,7 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
         force
         or content_changed
         or translation_reran
-        or patch["summary_status"] != "completed"
-        or patch["summary_prompt_version"] != SUMMARY_PROMPT_VERSION
+        or _summary_needed(patch)
     )
 
     if not summary_needed:
@@ -268,7 +270,8 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
         return True
 
     logger.info("patch_id=%s summarizing", patch_id)
-    _require_current(start_patch_summary(patch_id, content_hash))
+    translation = (korean_title, korean_content) if source_language == "en" else None
+    _require_current(start_patch_summary(patch_id, content_hash, translation))
 
     prompt = build_summary_prompt(
         game_name=patch["game_name"],
@@ -276,10 +279,14 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
         content=korean_content,
     )
     try:
-        summary = client.generate(prompt, system_instruction=SUMMARY_SYSTEM_INSTRUCTION)
+        summary = client.generate(prompt, system_instruction=SUMMARY_SYSTEM_INSTRUCTION).strip()
+        if not summary:
+            raise ValueError("Empty patch summary")
     except LLM_REQUEST_ERRORS as exc:
         reason = type(exc).__name__
-        _require_current(mark_patch_summary_failed(patch_id, content_hash, reason))
+        _require_current(mark_patch_summary_failed(
+            patch_id, content_hash, reason, patch.get("summarized_at"), translation,
+        ))
         logger.warning("patch_id=%s summary failed (%s)", patch_id, reason)
         return False
 
@@ -287,6 +294,7 @@ def _process_patch(patch: dict, client, force: bool) -> bool:
         patch_id=patch_id,
         expected_source_content_hash=content_hash,
         summary=summary,
+        expected_translation=translation,
         provider=client.provider,
         model=client.model,
         prompt_version=SUMMARY_PROMPT_VERSION,
@@ -320,12 +328,34 @@ def process_patch_by_id(
 
     client = create_llm_client()
 
-    current = process_patch(patch=patch, client=client, force=force)
+    outcome = _process_patch_result(patch, client, force)
 
     return {
         "patch_id": patch_id,
-        "status": "processed" if current else "superseded",
+        "status": "processed" if outcome == "succeeded" else outcome,
     }
+
+def _pending_patches(page_size: int, prioritize_waiting: bool):
+    offset = 0
+    selected = set()
+    while True:
+        page = get_game_patches_for_processing(
+            limit=page_size, offset=offset, prioritize_waiting=prioritize_waiting,
+        )
+        if not page:
+            return
+        for patch in page:
+            if needs_processing(patch):
+                # A concurrent manual rerun can move a row between ordered pages.
+                if prioritize_waiting:
+                    if patch["patch_id"] in selected:
+                        continue
+                    selected.add(patch["patch_id"])
+                yield patch
+        if len(page) < page_size:
+            return
+        offset += page_size
+
 
 def run_patch_llm_processing(
     process_limit: int = 0,
@@ -333,32 +363,24 @@ def run_patch_llm_processing(
 ) -> dict:
     client = None
     counts = {"processed": 0, "succeeded": 0, "failed": 0, "superseded": 0}
-    offset = 0
+    if scan_page_size < 1:
+        raise ValueError("scan_page_size must be positive")
+    pending = _pending_patches(scan_page_size, prioritize_waiting=process_limit > 0)
+    # Select the bounded batch before our writes move it in the wait-time order.
+    # Unlimited CLI scans use stable source order and stream their pages.
+    batch = list(islice(pending, process_limit)) if process_limit > 0 else pending
+    for patch in batch:
+        if client is None:
+            try:
+                client = create_llm_client()
+            except LLM_CLIENT_ERRORS as exc:
+                reason = type(exc).__name__
+                logger.warning("LLM client unavailable (%s)", reason)
+                return {**counts, "client_error": reason}
 
-    while process_limit <= 0 or counts["processed"] < process_limit:
-        patches = get_game_patches_for_processing(limit=scan_page_size, offset=offset)
-        if not patches:
-            break
-
-        for patch in patches:
-            if not needs_processing(patch):
-                continue
-
-            if client is None:
-                try:
-                    client = create_llm_client()
-                except LLM_CLIENT_ERRORS as exc:
-                    reason = type(exc).__name__
-                    logger.warning("LLM client unavailable (%s)", reason)
-                    return {**counts, "client_error": reason}
-
-            outcome = _process_patch_result(patch, client)
-            counts[outcome] += 1
-            counts["processed"] += 1
-            if 0 < process_limit <= counts["processed"]:
-                break
-
-        offset += scan_page_size
+        outcome = _process_patch_result(patch, client)
+        counts[outcome] += 1
+        counts["processed"] += 1
 
     logger.info("LLM processing result: %s", counts)
     return counts

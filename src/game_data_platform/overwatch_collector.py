@@ -22,14 +22,20 @@ def collect_overwatch_patch_notes() -> dict:
                                    "inserted": 0, "error": error})
             continue
 
-        inserted = sum(save_overwatch_patch_note(patch) for patch in patches)
-        locale_results.append({"locale": locale, "status": "success", "fetched": len(patches),
-                               "inserted": inserted})
+        valid = [patch for patch in patches if patch["content_text"].strip()]
+        invalid = len(patches) - len(valid)
+        status = "success"
+        if invalid:
+            status = "partial" if valid else "failed"
+            logger.warning("Overwatch %s: %s patches with empty bodies", locale, invalid)
+        inserted = sum(save_overwatch_patch_note(patch) for patch in valid)
+        locale_results.append({"locale": locale, "status": status, "fetched": len(valid),
+                               "invalid": invalid, "inserted": inserted})
 
     result = {
         "fetched": sum(locale["fetched"] for locale in locale_results),
         "inserted": sum(locale["inserted"] for locale in locale_results),
-        "failed": sum(locale["status"] == "failed" for locale in locale_results),
+        "failed": sum(locale["status"] != "success" for locale in locale_results),
         "locales": locale_results,
     }
     logger.info("Overwatch collector result: %s", result)

@@ -132,38 +132,19 @@ def parse_translation_response(
     )
 
     if title_match and content_match:
-        return (
-            title_match.group(1).strip(),
-            content_match.group(1).strip(),
+        title, content = title_match.group(1), content_match.group(1)
+    else:
+        # Also accept the established TITLE: / CONTENT: response format.
+        fallback_match = re.search(
+            r"TITLE\s*:\s*(.*?)\n+\s*CONTENT\s*:\s*(.*)",
+            cleaned,
+            flags=re.IGNORECASE | re.DOTALL,
         )
+        if not fallback_match:
+            raise ValueError("Invalid translation response format")
+        title, content = fallback_match.groups()
 
-    # 간혹 태그 대신 TITLE: / CONTENT: 형식으로
-    # 반환하는 경우까지 허용
-    fallback_match = re.search(
-        r"""
-        TITLE\s*:\s*
-        (.*?)
-        \n+
-        CONTENT\s*:\s*
-        (.*)
-        """,
-        cleaned,
-        flags=(
-            re.IGNORECASE
-            | re.DOTALL
-            | re.VERBOSE
-        ),
-    )
-
-    if fallback_match:
-        return (
-            fallback_match.group(1).strip(),
-            fallback_match.group(2).strip(),
-        )
-
-    preview = cleaned[:1000]
-
-    raise ValueError(
-        "Invalid translation response format. "
-        f"Response preview: {preview!r}"
-    )
+    title, content = title.strip(), content.strip()
+    if not title or not content:
+        raise ValueError("Empty translation title or content")
+    return title, content

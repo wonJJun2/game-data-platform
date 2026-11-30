@@ -22,10 +22,10 @@ def item(index, *, published=None):
 def collector(monkeypatch):
     anchor = Mock(return_value=(datetime.fromtimestamp(100, tz=timezone.utc), {"100"}))
     fetch = Mock()
-    save = Mock(side_effect=lambda record: int(record["steam_gid"]) > 100)
+    save = Mock(side_effect=lambda app_id, records: sum(int(r["steam_gid"]) > 100 for r in records))
     monkeypatch.setattr(news, "get_steam_news_anchor", anchor)
     monkeypatch.setattr(news, "get_news_for_app", fetch)
-    monkeypatch.setattr(news, "save_steam_news", save)
+    monkeypatch.setattr(news, "save_steam_news_batch", save)
     return anchor, fetch, save
 
 
@@ -41,7 +41,7 @@ def test_widens_only_if_a_full_response_cannot_show_continuity(collector, new):
     assert result["gap_detected"] is (new >= 19)
     assert result["continuity"] == "overlap"
     assert result["inserted"] == new
-    gids = [entry.args[0]["steam_gid"] for entry in save.call_args_list]
+    gids = [r["steam_gid"] for r in save.call_args.args[1]]
     assert len(gids) == len(set(gids))
 
 
@@ -81,7 +81,7 @@ def test_unordered_duplicates_and_distinct_ids_with_same_timestamp(collector):
     assert result["request_counts"] == [20]
     assert result["fetched"] == 4
     assert result["inserted"] == 2
-    assert [entry.args[0]["steam_gid"] for entry in save.call_args_list] == ["100", "102", "99", "101"]
+    assert [r["steam_gid"] for r in save.call_args.args[1]] == ["100", "102", "99", "101"]
 
 
 @pytest.mark.parametrize("initial", [False, True])
@@ -140,3 +140,104 @@ def test_http_client_only_uses_existing_parameters(monkeypatch):
     response.json.return_value = {"appnews": {"newsitems": None}}
     with pytest.raises(ValueError, match="invalid newsitems"):
         steam.get_news_for_app(70)
+
+
+@pytest.mark.parametrize("bridged", [False, True])
+def test_disjoint_windows_need_a_gid_bridge(collector, bridged):
+    _, fetch, save = collector
+    first = [item(i) for i in range(121, 101, -1)]
+    second = [item(100), item(99)]
+    # The bridge only shares one item with each window.
+    fetch.side_effect = [first, second, [item(102), item(101), item(100)] if bridged else second]
+    result = news.collect_news_for_game(GAME)
+    assert result["request_counts"] == [20, 40, 80]
+    assert result["status"] == ("success" if bridged else "partial")
+    assert result["continuity"] == ("overlap" if bridged else "unresolved")
+    save.assert_called_once()
+    assert {r["steam_gid"] for r in save.call_args.args[1]} == {
+        i["gid"] for i in first + second + ([item(101)] if bridged else [])
+    }
+
+
+@pytest.mark.parametrize("some_valid", [False, True])
+def test_invalid_articles_are_counted_individually(collector, some_valid):
+    anchor, fetch, save = collector
+    anchor.return_value = None
+    bad = [None, {**item(2), "title": "  "}, {**item(3), "date": 10**60},
+           {**item(4), "feed_type": {}}, {**item(5), "contents": "bad\x00body"}]
+    fetch.return_value = [item(8), *bad, item(7), item(8)] if some_valid else bad
+    result = news.collect_news_for_game(GAME)
+    assert result["status"] == ("partial" if some_valid else "failed")
+    assert result["invalid_items"] == 5
+    assert result["invalid_item_errors"] == {
+        "invalid_item": 1, "invalid_title": 1, "invalid_date": 1,
+        "invalid_feed_type": 1, "invalid_text": 1,
+    }
+    assert [r["steam_gid"] for r in save.call_args.args[1]] == (["8", "7"] if some_valid else [])
+
+
+@pytest.mark.integration
+def test_game_batch_rollback_then_recollect_all_25(isolated_postgres, monkeypatch):
+    from game_data_platform import storage
+    from game_data_platform.models import Game, SteamNews
+    from sqlalchemy import select
+
+    db = isolated_postgres
+    monkeypatch.setattr(storage, "get_connection", db.connect)
+    monkeypatch.setattr(storage, "SessionLocal", db.sessions)
+    now = datetime.now(timezone.utc)
+    with db.sessions.begin() as session:
+        session.add(Game(game_id=7, steam_app_id=70, name="Fixture game", created_at=now))
+    for gid in (99, 100):
+        assert storage.save_steam_news(news._news_record(70, item(gid), now))
+
+    def ids():
+        with db.sessions() as session:
+            return set(session.scalars(select(SteamNews.steam_gid)))
+
+    def fail_at_105(app_id, records):
+        # Exercise PostgreSQL's real NOT NULL constraint mid-batch.
+        broken = [{**r, "title": None} if r["steam_gid"] == "105" else r for r in records]
+        return storage.save_steam_news_batch(app_id, broken)
+
+    monkeypatch.setattr(news, "get_news_for_app", lambda app_id, count: [
+        item(i) for i in range(125, max(98, 125 - count), -1)
+    ])
+    with monkeypatch.context() as fault:
+        fault.setattr(news, "save_steam_news_batch", fail_at_105)
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            news.collect_news_for_game(GAME)
+    assert ids() == {"99", "100"}
+    assert storage.get_steam_news_anchor(7) == (datetime.fromtimestamp(100, timezone.utc), {"100"})
+    assert news.collect_news_for_game(GAME)["inserted"] == 25
+    assert news.collect_news_for_game(GAME)["inserted"] == 0
+    assert ids() == {str(i) for i in range(99, 126)}
+
+
+def test_batch_insert_error_exits_one_connection_with_failure(monkeypatch):
+    from unittest.mock import MagicMock
+    from game_data_platform import storage
+
+    connection = MagicMock()
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(storage, "get_connection", connect)
+    cursor = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = (7,)
+    cursor.executemany.side_effect = psycopg.OperationalError("fixture write error")
+    now = datetime.now(timezone.utc)
+    records = [news._news_record(70, item(i), now) for i in range(125, 100, -1)]
+    with pytest.raises(psycopg.OperationalError):
+        storage.save_steam_news_batch(70, records)
+    connect.assert_called_once_with()
+    insert, rows = cursor.executemany.call_args.args
+    assert "ON CONFLICT (game_id, steam_gid)" in insert
+    assert [r[1] for r in rows] == [str(i) for i in range(125, 100, -1)]
+    assert connection.__exit__.call_args.args[0] is psycopg.OperationalError
+
+
+def test_small_initial_request_also_stops_after_four_windows(collector):
+    _, fetch, _ = collector
+    fetch.side_effect = lambda app_id, count: [item(i) for i in range(150, 150 - count, -1)]
+    result = news.collect_news_for_game(GAME, count=1)
+    assert result["request_counts"] == [1, 2, 4, 8]
+    assert result["status"] == "partial" and result["gap_reason"] == "request_limit"

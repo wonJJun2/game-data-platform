@@ -41,6 +41,7 @@ def run_patch_pipeline(llm_process_limit: int = 0) -> dict:
         any(game["status"] != "failed" for game in steam)
         or pubg["candidates"] > pubg["failed"]
         or targets["overwatch"] > overwatch["failed"]
+        or overwatch["fetched"] > 0
     )
     collection_status = "success"
     if any(failures.values()):
