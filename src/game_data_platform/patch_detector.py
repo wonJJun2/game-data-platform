@@ -30,13 +30,13 @@ CONTENT_PATCH_KEYWORDS = [
 
 
 def detect_patch(news: dict) -> dict:
-    title = news.get("title", "").lower()
-    contents = news.get("contents", "").lower()
-    feed_name = news.get("feed_name", "").lower()
+    title = (news.get("title") or "").lower()
+    contents = (news.get("contents") or "").lower()
+    feed_name = (news.get("feed_name") or "").lower()
 
     tags = [
         str(tag).lower()
-        for tag in news.get("tags", [])
+        for tag in (news.get("tags") or [])
     ]
 
     # 1. 명확한 제외 제목

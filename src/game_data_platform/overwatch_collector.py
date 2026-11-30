@@ -1,97 +1,40 @@
 import logging
 
 import httpx
-import psycopg
 
-from game_data_platform.overwatch import (
-    get_patch_notes,
-)
-from game_data_platform.storage import (
-    save_overwatch_patch_note,
-)
+from game_data_platform.overwatch import get_patch_notes
+from game_data_platform.storage import save_overwatch_patch_note
 
 
 logger = logging.getLogger(__name__)
-
-
-LOCALES = [
-    "ko-KR",
-    "en-US",
-]
+LOCALES = ["ko-KR", "en-US"]
 
 
 def collect_overwatch_patch_notes() -> dict:
-    fetched = 0
-    inserted = 0
-
     locale_results = []
-
     for locale in LOCALES:
         try:
-            patch_notes = get_patch_notes(
-                locale
-            )
+            patches = get_patch_notes(locale)
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
+            error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            logger.warning("Overwatch fetch failed: locale=%s error=%s", locale, error)
+            locale_results.append({"locale": locale, "status": "failed", "fetched": 0,
+                                   "inserted": 0, "error": error})
+            continue
 
-            locale_inserted = 0
-
-            for patch_note in patch_notes:
-                was_inserted = (
-                    save_overwatch_patch_note(
-                        patch_note
-                    )
-                )
-
-                if was_inserted:
-                    locale_inserted += 1
-
-            fetched += len(patch_notes)
-            inserted += locale_inserted
-
-            locale_result = {
-                "locale": locale,
-                "fetched": len(patch_notes),
-                "inserted": locale_inserted,
-            }
-
-            locale_results.append(
-                locale_result
-            )
-
-            logger.info(
-                "Overwatch patch notes: %s",
-                locale_result,
-            )
-
-        except (
-            httpx.TimeoutException,
-            httpx.HTTPStatusError,
-            httpx.RequestError,
-            psycopg.Error,
-            ValueError,
-        ) as exc:
-            logger.exception(
-                "Failed to collect "
-                "Overwatch patch notes "
-                "locale=%s: %s",
-                locale,
-                exc,
-            )
+        inserted = sum(save_overwatch_patch_note(patch) for patch in patches)
+        locale_results.append({"locale": locale, "status": "success", "fetched": len(patches),
+                               "inserted": inserted})
 
     result = {
-        "fetched": fetched,
-        "inserted": inserted,
+        "fetched": sum(locale["fetched"] for locale in locale_results),
+        "inserted": sum(locale["inserted"] for locale in locale_results),
+        "failed": sum(locale["status"] == "failed" for locale in locale_results),
         "locales": locale_results,
     }
-
-    logger.info(
-        "Overwatch collector result: %s",
-        result,
-    )
-
+    logger.info("Overwatch collector result: %s", result)
     return result
 
 
 def main() -> None:
-    print(
-        collect_overwatch_patch_notes()
-    )
+    print(collect_overwatch_patch_notes())

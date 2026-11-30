@@ -7,7 +7,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from game_data_platform.database import SessionLocal
-from game_data_platform.models import Game, GamePatch, GamePatchProcessing
+from game_data_platform.models import Game, GamePatch, GamePatchProcessing, SteamNews
 from game_data_platform.text_utils import clean_patch_content, make_content_hash
 
 from psycopg.types.json import Jsonb
@@ -46,6 +46,20 @@ def get_game(game_id: int):
             "created_at": game.created_at,
             "header_image_url": game.header_image_url,
         }
+
+def get_steam_news_anchor(game_id: int) -> tuple[datetime, set[str]] | None:
+    """Read all stored IDs at the newest publication timestamp for this game."""
+    latest = select(func.max(SteamNews.published_at)).where(SteamNews.game_id == game_id)
+    statement = select(SteamNews.published_at, SteamNews.steam_gid).where(
+        SteamNews.game_id == game_id,
+        SteamNews.published_at == latest.scalar_subquery(),
+    )
+    with SessionLocal() as session:
+        rows = session.execute(statement).all()
+    if not rows:
+        return None
+    return rows[0].published_at, {row.steam_gid for row in rows}
+
 
 def save_steam_news(data: dict) -> bool:
     with get_connection() as conn:

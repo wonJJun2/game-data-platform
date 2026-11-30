@@ -146,7 +146,8 @@ def test_processor_propagates_hash_and_stops_stale_work(
     if calls < 2:
         processor_writes["save_patch_summary"].assert_not_called()
     if llm_failure:
-        assert ("LLM failure" in caplog.text) == (rejected_write is None)
+        assert (f"{llm_failure} failed (ValueError)" in caplog.text) == (rejected_write is None)
+        assert "LLM failure" not in caplog.text
 
 
 def test_korean_source_keeps_skip_policy(patch_snapshot, processor_writes):
@@ -185,5 +186,7 @@ def test_web_background_and_automatic_pipeline_use_guarded_processor(
     assert task.func(*task.args)["status"] == "superseded"
     assert patch_pipeline.run_patch_llm_processing is processor.run_patch_llm_processing
     monkeypatch.setattr(processor, "get_game_patches_for_processing", Mock(return_value=[patch_snapshot]))
-    assert patch_pipeline.run_patch_llm_processing(process_limit=1) == {"processed": 1}
+    assert patch_pipeline.run_patch_llm_processing(process_limit=1) == {
+        "processed": 1, "succeeded": 0, "failed": 0, "superseded": 1,
+    }
     assert client.generate.call_count == 2

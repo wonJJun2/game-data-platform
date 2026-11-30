@@ -1,6 +1,11 @@
 import logging
 import os
 
+import httpx
+from google.auth.exceptions import GoogleAuthError
+from google.genai.errors import APIError
+from requests.exceptions import RequestException
+
 from game_data_platform.llm.factory import (
     create_llm_client,
 )
@@ -34,6 +39,18 @@ from game_data_platform.text_utils import (
 logger = logging.getLogger(__name__)
 
 TARGET_LANGUAGE = "ko"
+LLM_REQUEST_ERRORS = (
+    APIError,
+    GoogleAuthError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    RequestException,
+    ConnectionError,
+    TimeoutError,
+    ValueError,
+)
+# The SDK loads TLS trust material when it constructs its clients.
+LLM_CLIENT_ERRORS = (KeyError, OSError) + LLM_REQUEST_ERRORS
 
 
 def normalize_language(
@@ -145,22 +162,26 @@ def _require_current(updated: bool) -> None:
 
 def process_patch(patch: dict, client, force: bool = False) -> bool:
     """Process a patch snapshot. Return False if it was superseded."""
+    return _process_patch_result(patch, client, force) != "superseded"
+
+
+def _process_patch_result(patch: dict, client, force: bool = False) -> str:
     try:
-        _process_patch(patch, client, force)
+        completed = _process_patch(patch, client, force)
     except _PatchProcessingSuperseded:
         logger.info("patch_id=%s discarded superseded LLM work", patch["patch_id"])
-        return False
-    return True
+        return "superseded"
+    return "succeeded" if completed else "failed"
 
 
-def _process_patch(patch: dict, client, force: bool) -> None:
+def _process_patch(patch: dict, client, force: bool) -> bool:
     patch_id = patch["patch_id"]
     source_language = normalize_language(patch["source_language"])
     cleaned_content = clean_patch_content(patch["content_text"])
 
     if not cleaned_content:
         logger.warning("patch_id=%s empty content", patch_id)
-        return
+        return False
 
     content_hash = make_content_hash(cleaned_content)
     content_changed = patch["source_content_hash"] != content_hash
@@ -197,22 +218,21 @@ def _process_patch(patch: dict, client, force: bool) -> None:
             logger.info("patch_id=%s translating", patch_id)
             _require_current(start_patch_translation(patch_id, content_hash))
 
+            prompt = build_translation_prompt(
+                game_name=patch["game_name"],
+                title=patch["title"],
+                content=cleaned_content,
+            )
             try:
                 response = client.generate(
-                    build_translation_prompt(
-                        game_name=patch["game_name"],
-                        title=patch["title"],
-                        content=cleaned_content,
-                    ),
-                    system_instruction=TRANSLATION_SYSTEM_INSTRUCTION,
+                    prompt, system_instruction=TRANSLATION_SYSTEM_INSTRUCTION,
                 )
                 korean_title, korean_content = parse_translation_response(response)
-            except Exception as exc:
-                _require_current(mark_patch_translation_failed(
-                    patch_id, content_hash, str(exc),
-                ))
-                logger.exception("patch_id=%s translation failed", patch_id)
-                return
+            except LLM_REQUEST_ERRORS as exc:
+                reason = type(exc).__name__
+                _require_current(mark_patch_translation_failed(patch_id, content_hash, reason))
+                logger.warning("patch_id=%s translation failed (%s)", patch_id, reason)
+                return False
 
             _require_current(save_patch_translation(
                 patch_id=patch_id,
@@ -233,7 +253,7 @@ def _process_patch(patch: dict, client, force: bool) -> None:
         error = f"Unsupported source language: {patch['source_language']}"
         _require_current(mark_patch_translation_failed(patch_id, content_hash, error))
         logger.error("patch_id=%s %s", patch_id, error)
-        return
+        return False
 
     summary_needed = (
         force
@@ -245,24 +265,23 @@ def _process_patch(patch: dict, client, force: bool) -> None:
 
     if not summary_needed:
         logger.info("patch_id=%s already processed", patch_id)
-        return
+        return True
 
     logger.info("patch_id=%s summarizing", patch_id)
     _require_current(start_patch_summary(patch_id, content_hash))
 
+    prompt = build_summary_prompt(
+        game_name=patch["game_name"],
+        title=korean_title,
+        content=korean_content,
+    )
     try:
-        summary = client.generate(
-            build_summary_prompt(
-                game_name=patch["game_name"],
-                title=korean_title,
-                content=korean_content,
-            ),
-            system_instruction=SUMMARY_SYSTEM_INSTRUCTION,
-        )
-    except Exception as exc:
-        _require_current(mark_patch_summary_failed(patch_id, content_hash, str(exc)))
-        logger.exception("patch_id=%s summary failed", patch_id)
-        return
+        summary = client.generate(prompt, system_instruction=SUMMARY_SYSTEM_INSTRUCTION)
+    except LLM_REQUEST_ERRORS as exc:
+        reason = type(exc).__name__
+        _require_current(mark_patch_summary_failed(patch_id, content_hash, reason))
+        logger.warning("patch_id=%s summary failed (%s)", patch_id, reason)
+        return False
 
     _require_current(save_patch_summary(
         patch_id=patch_id,
@@ -273,6 +292,7 @@ def _process_patch(patch: dict, client, force: bool) -> None:
         prompt_version=SUMMARY_PROMPT_VERSION,
     ))
     logger.info("patch_id=%s completed", patch_id)
+    return True
 
 
 def process_patch_by_id(
@@ -311,37 +331,12 @@ def run_patch_llm_processing(
     process_limit: int = 0,
     scan_page_size: int = 50,
 ) -> dict:
-    client = create_llm_client()
-
-    limit_label = (
-        process_limit
-        if process_limit > 0
-        else "unlimited"
-    )
-
-    logger.info(
-        "LLM processing started "
-        "limit=%s provider=%s model=%s",
-        limit_label,
-        client.provider,
-        client.model,
-    )
-
-    processed_count = 0
+    client = None
+    counts = {"processed": 0, "succeeded": 0, "failed": 0, "superseded": 0}
     offset = 0
 
-    while True:
-        if (
-            process_limit > 0
-            and processed_count >= process_limit
-        ):
-            break
-
-        patches = get_game_patches_for_processing(
-            limit=scan_page_size,
-            offset=offset,
-        )
-
+    while process_limit <= 0 or counts["processed"] < process_limit:
+        patches = get_game_patches_for_processing(limit=scan_page_size, offset=offset)
         if not patches:
             break
 
@@ -349,40 +344,24 @@ def run_patch_llm_processing(
             if not needs_processing(patch):
                 continue
 
-            try:
-                process_patch(
-                    patch,
-                    client,
-                )
+            if client is None:
+                try:
+                    client = create_llm_client()
+                except LLM_CLIENT_ERRORS as exc:
+                    reason = type(exc).__name__
+                    logger.warning("LLM client unavailable (%s)", reason)
+                    return {**counts, "client_error": reason}
 
-            except Exception:
-                logger.exception(
-                    "patch_id=%s "
-                    "unexpected processing error",
-                    patch["patch_id"],
-                )
-
-            processed_count += 1
-
-            if (
-                process_limit > 0
-                and processed_count >= process_limit
-            ):
+            outcome = _process_patch_result(patch, client)
+            counts[outcome] += 1
+            counts["processed"] += 1
+            if 0 < process_limit <= counts["processed"]:
                 break
 
         offset += scan_page_size
 
-    result = {
-        "processed": processed_count,
-    }
-
-    logger.info(
-        "LLM processing finished "
-        "processed=%s",
-        processed_count,
-    )
-
-    return result
+    logger.info("LLM processing result: %s", counts)
+    return counts
 
 
 def main() -> None:
