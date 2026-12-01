@@ -24,4 +24,10 @@ def get_news_for_app(
 
     data = response.json()
 
-    return data["appnews"].get("newsitems", [])
+    try:
+        items = data["appnews"].get("newsitems", [])
+    except (AttributeError, KeyError, TypeError):
+        raise ValueError("Steam news response has an invalid appnews object") from None
+    if not isinstance(items, list):
+        raise ValueError("Steam news response has an invalid newsitems field")
+    return items

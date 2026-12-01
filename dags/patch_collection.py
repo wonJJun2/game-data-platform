@@ -1,6 +1,8 @@
 from datetime import timedelta
 import os
 import pendulum
+import psycopg
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow.sdk import dag, task
 
@@ -10,14 +12,6 @@ from game_data_platform.patch_pipeline import (
 from game_data_platform.discord_patch_notification_service import (
     enqueue_pending_patch_notifications,
 )
-
-def check_collection_failures(result: dict) -> None:
-    failures = result["collection_failures"]
-
-    if any(count > 0 for count in failures.values()):
-        raise RuntimeError(
-            f"Patch collection partial failure: {failures}"
-        )
 
 @dag(
     dag_id="patch_collection",
@@ -54,18 +48,22 @@ def patch_collection():
             llm_process_limit=llm_limit,
         )
 
-        print("Patch collection result:", result)
-
-        check_collection_failures(result)
+        return {
+            "status": result["status"],
+            "collection_failures": result["collection_failures"],
+            "llm_failed": result["llm_processing"]["failed"],
+            "llm_client_error": result["llm_processing"].get("client_error"),
+        }
 
     @task(
         retries=2,
         retry_delay=timedelta(minutes=5),
     )
     def enqueue_patch_notifications():
-        result = enqueue_pending_patch_notifications(
-            batch_size=100,
-        )
+        try:
+            result = enqueue_pending_patch_notifications(batch_size=100)
+        except (psycopg.Error, SQLAlchemyError) as exc:
+            raise RuntimeError(f"Patch Outbox database failure ({type(exc).__name__})") from None
 
         print(
             "Patch notification outbox result:",
@@ -74,9 +72,14 @@ def patch_collection():
 
         return result
 
+    @task(retries=0)
+    def check_patch_pipeline_health(collection: dict):
+        if collection["status"] != "success":
+            raise RuntimeError(f"Patch pipeline degraded after Outbox registration: {collection}")
+
     collection_task = collect_patches()
     notification_task = enqueue_patch_notifications()
-
-    collection_task >> notification_task
+    health_task = check_patch_pipeline_health(collection_task)
+    collection_task >> notification_task >> health_task
 
 patch_collection()

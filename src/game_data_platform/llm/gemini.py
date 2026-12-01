@@ -117,21 +117,16 @@ class GeminiClient:
                     )
                 )
 
-                if not response.text:
+                text = (response.text or "").strip()
+                if not text:
                     raise ValueError(
                         "LLM returned empty response"
                     )
 
-                return response.text.strip()
+                return text
 
             except ClientError as exc:
-                status_code = getattr(
-                    exc,
-                    "status_code",
-                    None,
-                )
-
-                if status_code != 429:
+                if exc.code != 429:
                     raise
 
                 if attempt >= max_quota_retries:

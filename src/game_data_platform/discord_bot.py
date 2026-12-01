@@ -224,7 +224,7 @@ async def patch_channel(
         )
         return
 
-    # 3. Bot의 채널 접근 및 메시지 전송 권한 확인
+    # 3. Bot의 채널 접근, 메시지 전송 및 파일 첨부 권한 확인
     bot_member = interaction.guild.me
 
     if bot_member is None:
@@ -243,6 +243,14 @@ async def patch_channel(
         await interaction.response.send_message(
             "선택한 채널에 봇의 채널 보기 및 "
             "메시지 전송 권한이 필요합니다.",
+            ephemeral=True,
+        )
+        return
+
+    if not permissions.attach_files:
+        await interaction.response.send_message(
+            "긴 패치노트를 TXT 파일로 보내려면 선택한 채널에 "
+            "봇의 파일 첨부 권한이 필요합니다.",
             ephemeral=True,
         )
         return

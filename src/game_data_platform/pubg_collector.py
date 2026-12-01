@@ -34,6 +34,7 @@ def collect_pubg_patch_notes() -> dict:
     collected = 0
     unchanged = 0
     failed = 0
+    skipped = 0
 
     for steam_patch in steam_patches:
         if (
@@ -53,66 +54,28 @@ def collect_pubg_patch_notes() -> dict:
         candidates += 1
 
         try:
-            patch = fetch_pubg_patch(
-                source_url
-            )
-
-            if not is_pubg_patch_title(
-                patch["title"]
-            ):
-                logger.info(
-                    (
-                        "Skip non-patch PUBG news: "
-                        "%s | %s"
-                    ),
-                    patch["source_patch_id"],
-                    patch["title"],
-                )
-                continue
-
-            changed = (
-                save_pubg_patch_note(
-                    patch
-                )
-            )
-
-            if changed:
-                collected += 1
-
-                logger.info(
-                    (
-                        "PUBG patch collected: "
-                        "%s | %s"
-                    ),
-                    patch[
-                        "source_patch_id"
-                    ],
-                    patch["title"],
-                )
-            else:
-                unchanged += 1
-
-        except (
-            httpx.TimeoutException,
-            httpx.HTTPStatusError,
-            httpx.RequestError,
-            ValueError,
-        ) as error:
+            patch = fetch_pubg_patch(source_url)
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as exc:
             failed += 1
+            error = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            logger.warning("PUBG fetch failed: steam_gid=%s error=%s", steam_patch["steam_gid"], error)
+            continue
 
-            logger.exception(
-                (
-                    "PUBG patch collection "
-                    "failed: %s"
-                ),
-                source_url,
-            )
+        if not is_pubg_patch_title(patch["title"]):
+            skipped += 1
+            continue
+
+        if save_pubg_patch_note(patch):
+            collected += 1
+        else:
+            unchanged += 1
 
     result = {
         "candidates": candidates,
         "collected": collected,
         "unchanged": unchanged,
         "failed": failed,
+        "skipped": skipped,
     }
 
     logger.info(

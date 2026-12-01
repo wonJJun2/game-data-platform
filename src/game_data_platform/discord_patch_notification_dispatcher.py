@@ -16,6 +16,7 @@ from game_data_platform.discord_patch_notification_worker import (
 from game_data_platform.discord_patch_notification_sender import (
     PatchDeliveryNotEligible,
     PatchContentNotReady,
+    PatchDeliveryChannelChanged,
     send_patch_channel_notification,
 )
 
@@ -32,7 +33,7 @@ async def dispatch_one_patch_notification(
     반환값:
         empty     처리할 작업 없음
         sent      Discord 전송 및 DB 성공 처리
-        deferred  한국어 본문 미준비로 보류
+        deferred  한국어 본문 미준비 또는 채널 변경으로 보류
         cancelled 구독 또는 채널 조건 불충족
         retry     일시적 실패 후 재시도 예약
         failed    최종 실패
@@ -86,14 +87,14 @@ async def dispatch_one_patch_notification(
         )
         return "cancelled"
 
-    except PatchContentNotReady as exc:
-        # 3-B. 번역 미완료는 발송 시도 예산을 소모하지 않음
+    except (PatchContentNotReady, PatchDeliveryChannelChanged) as exc:
+        # 3-B. 외부 발송을 시도하지 않았으므로 발송 예산 복구
         updated = await asyncio.to_thread(
             defer_patch_notification,
             job_id,
             attempt_count,
             str(exc),
-            delay_minutes=60,
+            delay_minutes=1 if isinstance(exc, PatchDeliveryChannelChanged) else 60,
         )
 
         if not updated:

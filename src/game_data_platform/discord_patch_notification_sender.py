@@ -107,6 +107,10 @@ class PatchContentNotReady(Exception):
     """최신 한국어 패치 본문이 준비되지 않음."""
 
 
+class PatchDeliveryChannelChanged(Exception):
+    """채널 조회 중 설정이 변경되어 새 채널에서 재시도해야 함."""
+
+
 def load_patch_notification_delivery(
     notification_id: int,
     attempt_count: int,
@@ -166,7 +170,7 @@ def load_patch_notification_delivery(
             DiscordPatchNotificationOutbox.id == notification_id,
             DiscordPatchNotificationOutbox.status == "processing",
             DiscordPatchNotificationOutbox.attempt_count == attempt_count,
-            DiscordPatchNotificationOutbox.lease_until > func.now(),
+            DiscordPatchNotificationOutbox.lease_until > func.clock_timestamp(),
         )
     )
 
@@ -197,24 +201,33 @@ async def send_patch_channel_notification(
 ) -> int:
     """현재 구독 채널로 한국어 전체 패치노트를 발송한다."""
 
-    delivery = await asyncio.to_thread(
-        load_patch_notification_delivery,
+    claim = (
         int(notification["notification_id"]),
         int(notification["attempt_count"]),
     )
-
+    delivery = await asyncio.to_thread(load_patch_notification_delivery, *claim)
     channel_id = int(delivery["channel_id"])
-    guild_id = int(delivery["guild_id"])
 
-    channel = client.get_channel(channel_id)
+    channel = None
+    lookup_error = None
+    try:
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            channel = await client.fetch_channel(channel_id)
+    except discord.HTTPException as exc:
+        # The old channel may have been deleted during a settings change.
+        lookup_error = exc
 
-    if channel is None:
-        channel = await client.fetch_channel(channel_id)
+    delivery = await asyncio.to_thread(load_patch_notification_delivery, *claim)
+    if int(delivery["channel_id"]) != channel_id:
+        raise PatchDeliveryChannelChanged("Patch notification channel changed during lookup")
+    if lookup_error is not None:
+        raise lookup_error
 
     # 다른 서버나 메시지 전송 불가능한 채널로 발송 방지
     if (
         getattr(getattr(channel, "guild", None), "id", None)
-        != guild_id
+        != int(delivery["guild_id"])
         or not callable(getattr(channel, "send", None))
     ):
         raise PatchDeliveryNotEligible(

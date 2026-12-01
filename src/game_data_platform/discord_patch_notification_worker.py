@@ -1,7 +1,7 @@
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text
 
 from game_data_platform.database import SessionLocal
 from game_data_platform.models import (
@@ -61,12 +61,12 @@ def claim_ready_patch_notifications(
               AND (
                   (
                       status IN ('pending', 'retry')
-                      AND next_attempt_at <= NOW()
+                      AND next_attempt_at <= statement_timestamp()
                   )
                   OR (
                       status = 'processing'
                       AND lease_until IS NOT NULL
-                      AND lease_until <= NOW()
+                      AND lease_until <= statement_timestamp()
                   )
               )
               AND (
@@ -98,12 +98,12 @@ def claim_ready_patch_notifications(
               AND (
                   (
                       status IN ('pending', 'retry')
-                      AND next_attempt_at <= NOW()
+                      AND next_attempt_at <= statement_timestamp()
                   )
                   OR (
                       status = 'processing'
                       AND lease_until IS NOT NULL
-                      AND lease_until <= NOW()
+                      AND lease_until <= statement_timestamp()
                   )
               )
               AND (
@@ -121,7 +121,7 @@ def claim_ready_patch_notifications(
                 attempt_count = n.attempt_count + 1,
                 delivery_attempt_count =
                     n.delivery_attempt_count + 1,
-                lease_until = NOW() + INTERVAL '5 minutes'
+                lease_until = clock_timestamp() + INTERVAL '5 minutes'
             FROM picked
             WHERE n.id = picked.id
             RETURNING
@@ -158,6 +158,25 @@ def claim_ready_patch_notifications(
     return [dict(row) for row in rows]
 
 
+def _lock_owned_job(session, notification_id, attempt_count):
+    job = session.scalar(
+        select(DiscordPatchNotificationOutbox)
+        .where(
+            DiscordPatchNotificationOutbox.id == notification_id,
+            DiscordPatchNotificationOutbox.status == "processing",
+            DiscordPatchNotificationOutbox.attempt_count == attempt_count,
+        )
+        .with_for_update()
+    )
+    if job is None:
+        return None, None
+    # The transaction may have waited past the deadline to acquire the lock.
+    now = session.scalar(select(func.clock_timestamp()))
+    if job.lease_until is None or job.lease_until <= now:
+        return None, None
+    return job, now
+
+
 def mark_patch_notification_sent(
     notification_id: int,
     attempt_count: int,
@@ -169,31 +188,15 @@ def mark_patch_notification_sent(
             "notification_id and attempt_count must be >= 1"
         )
 
-    statement = (
-        update(DiscordPatchNotificationOutbox)
-        .where(
-            DiscordPatchNotificationOutbox.id == notification_id,
-            DiscordPatchNotificationOutbox.status == "processing",
-            DiscordPatchNotificationOutbox.attempt_count == attempt_count,
-            DiscordPatchNotificationOutbox.lease_until > func.now(),
-        )
-        .values(
-            status="sent",
-            sent_at=func.now(),
-            lease_until=None,
-            last_error=None,
-        )
-        .returning(
-            DiscordPatchNotificationOutbox.id
-        )
-    )
-
     with SessionLocal.begin() as session:
-        updated_id = session.execute(
-            statement
-        ).scalar_one_or_none()
-
-    return updated_id is not None
+        job, now = _lock_owned_job(session, notification_id, attempt_count)
+        if job is None:
+            return False
+        job.status = "sent"
+        job.sent_at = now
+        job.lease_until = None
+        job.last_error = None
+    return True
 
 
 def mark_patch_notification_failed(
@@ -221,26 +224,9 @@ def mark_patch_notification_failed(
             "attempt_count and max_attempts must be >= 1"
         )
 
-    # 1. 현재 Worker가 소유한 유효한 작업을 잠금
-    statement = (
-        select(DiscordPatchNotificationOutbox)
-        .where(
-            DiscordPatchNotificationOutbox.id == notification_id,
-            DiscordPatchNotificationOutbox.status == "processing",
-            DiscordPatchNotificationOutbox.attempt_count == attempt_count,
-            DiscordPatchNotificationOutbox.lease_until > func.now(),
-            DiscordPatchNotificationOutbox.delivery_attempt_count >= 1,
-        )
-        .with_for_update()
-    )
-
     with SessionLocal.begin() as session:
-        notification = session.scalar(
-            statement
-        )
-
-        # Lease 만료 또는 다른 Worker가 재선점한 경우
-        if notification is None:
+        notification, now = _lock_owned_job(session, notification_id, attempt_count)
+        if notification is None or notification.delivery_attempt_count < 1:
             return False
 
         # 2. DB에 저장된 실제 발송 시도 횟수 사용
@@ -270,8 +256,6 @@ def mark_patch_notification_failed(
             ),
             3600,
         )
-
-        now = datetime.now(timezone.utc)
 
         next_attempt_at = (
             now + timedelta(seconds=delay_seconds)
@@ -307,31 +291,15 @@ def cancel_patch_notification(
             "notification_id and attempt_count must be >= 1"
         )
 
-    statement = (
-        update(DiscordPatchNotificationOutbox)
-        .where(
-            DiscordPatchNotificationOutbox.id == notification_id,
-            DiscordPatchNotificationOutbox.status == "processing",
-            DiscordPatchNotificationOutbox.attempt_count == attempt_count,
-            DiscordPatchNotificationOutbox.lease_until > func.now(),
-        )
-        .values(
-            status="cancelled",
-            lease_until=None,
-            last_error=str(reason)[:2000],
-            sent_at=None,
-        )
-        .returning(
-            DiscordPatchNotificationOutbox.id
-        )
-    )
-
     with SessionLocal.begin() as session:
-        updated_id = session.execute(
-            statement
-        ).scalar_one_or_none()
-
-    return updated_id is not None
+        job, _ = _lock_owned_job(session, notification_id, attempt_count)
+        if job is None:
+            return False
+        job.status = "cancelled"
+        job.lease_until = None
+        job.last_error = str(reason)[:2000]
+        job.sent_at = None
+    return True
 
 
 def defer_patch_notification(
@@ -340,9 +308,9 @@ def defer_patch_notification(
     reason: str,
     delay_minutes: int = 60,
 ) -> bool:
-    """한국어 본문 미준비 작업을 나중에 다시 확인하도록 보류한다.
+    """아직 발송할 수 없는 작업을 나중에 다시 확인하도록 보류한다.
 
-    번역 미완료는 Discord API 발송 실패가 아니므로
+    Discord 발송을 시도하지 않았으므로
     delivery_attempt_count만 1 감소시켜 예산을 복구한다.
 
     attempt_count는 감소시키지 않아 Worker 선점 번호를 유지한다.
@@ -358,38 +326,14 @@ def defer_patch_notification(
             "delay_minutes must be >= 1"
         )
 
-    next_attempt_at = (
-        datetime.now(timezone.utc)
-        + timedelta(minutes=delay_minutes)
-    )
-
-    statement = (
-        update(DiscordPatchNotificationOutbox)
-        .where(
-            DiscordPatchNotificationOutbox.id == notification_id,
-            DiscordPatchNotificationOutbox.status == "processing",
-            DiscordPatchNotificationOutbox.attempt_count == attempt_count,
-            DiscordPatchNotificationOutbox.lease_until > func.now(),
-            DiscordPatchNotificationOutbox.delivery_attempt_count >= 1,
-        )
-        .values(
-            status="retry",
-            delivery_attempt_count=(
-                DiscordPatchNotificationOutbox.delivery_attempt_count - 1
-            ),
-            next_attempt_at=next_attempt_at,
-            lease_until=None,
-            last_error=str(reason)[:2000],
-            sent_at=None,
-        )
-        .returning(
-            DiscordPatchNotificationOutbox.id
-        )
-    )
-
     with SessionLocal.begin() as session:
-        updated_id = session.execute(
-            statement
-        ).scalar_one_or_none()
-
-    return updated_id is not None
+        job, now = _lock_owned_job(session, notification_id, attempt_count)
+        if job is None or job.delivery_attempt_count < 1:
+            return False
+        job.status = "retry"
+        job.delivery_attempt_count -= 1
+        job.next_attempt_at = now + timedelta(minutes=delay_minutes)
+        job.lease_until = None
+        job.last_error = str(reason)[:2000]
+        job.sent_at = None
+    return True
