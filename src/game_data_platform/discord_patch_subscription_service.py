@@ -67,49 +67,85 @@ def subscribe_patch_game(
     """
 
     with SessionLocal.begin() as session:
-        # 1. 지원 게임인지 확인
-        steam_app_id = session.execute(
-            select(Game.steam_app_id).where(
-                Game.game_id == game_id
-            )
-        ).scalar_one_or_none()
+        return _insert_subscription(session, guild_id, game_id)
 
-        if steam_app_id not in SUPPORTED_PATCH_APP_IDS:
-            raise ValueError(
-                "패치 알림은 현재 Overwatch와 PUBG만 지원합니다."
-            )
 
-        # 2. 현재 최대 패치 ID 조회
-        start_after_patch_id = session.execute(
-            select(
-                func.coalesce(
-                    func.max(GamePatch.id),
-                    0,
-                )
-            )
+def subscribe_patch_game_in_channel(
+    guild_id: int, channel_id: int, game_id: int
+) -> tuple[bool, int]:
+    """Start delivery only on an explicit command; never retarget an existing guild."""
+    with SessionLocal.begin() as session:
+        session.execute(
+            insert(DiscordPatchChannel)
+            .values(guild_id=guild_id, channel_id=channel_id)
+            .on_conflict_do_nothing(index_elements=[DiscordPatchChannel.guild_id])
+        )
+        existing = session.execute(
+            select(DiscordPatchChannel.channel_id)
+            .where(DiscordPatchChannel.guild_id == guild_id)
+            .with_for_update()
         ).scalar_one()
+        if existing != channel_id:
+            return False, existing
+        return _insert_subscription(session, guild_id, game_id), existing
 
-        # 3. 구독과 시작 기준을 함께 저장
-        statement = (
-            insert(DiscordPatchGameSubscription)
-            .values(
-                guild_id=guild_id,
-                game_id=game_id,
-                start_after_patch_id=start_after_patch_id,
-            )
-            .on_conflict_do_nothing(
-                constraint=(
-                    "uq_discord_patch_game_subscriptions_guild_game"
-                )
-            )
-            .returning(DiscordPatchGameSubscription.id)
+
+def _insert_subscription(session, guild_id: int, game_id: int) -> bool:
+    # 1. 지원 게임인지 확인
+    steam_app_id = session.execute(
+        select(Game.steam_app_id).where(
+            Game.game_id == game_id
+        )
+    ).scalar_one_or_none()
+
+    if steam_app_id not in SUPPORTED_PATCH_APP_IDS:
+        raise ValueError(
+            "패치 알림은 현재 Overwatch와 PUBG만 지원합니다."
         )
 
-        inserted_id = session.execute(
-            statement
-        ).scalar_one_or_none()
+    # 2. 현재 최대 패치 ID 조회
+    start_after_patch_id = session.execute(
+        select(
+            func.coalesce(
+                func.max(GamePatch.id),
+                0,
+            )
+        )
+    ).scalar_one()
+
+    # 3. 구독과 시작 기준을 함께 저장
+    statement = (
+        insert(DiscordPatchGameSubscription)
+        .values(
+            guild_id=guild_id,
+            game_id=game_id,
+            start_after_patch_id=start_after_patch_id,
+        )
+        .on_conflict_do_nothing(
+            constraint=(
+                "uq_discord_patch_game_subscriptions_guild_game"
+            )
+        )
+        .returning(DiscordPatchGameSubscription.id)
+    )
+
+    inserted_id = session.execute(
+        statement
+    ).scalar_one_or_none()
 
     return inserted_id is not None
+
+
+def patch_removal_statement(guild_id: int, game_id: int):
+    """서버(채널)·게임 단위 구독 해제의 단일 정의. 봇과 운영 화면이 함께 쓴다."""
+    return (
+        delete(DiscordPatchGameSubscription)
+        .where(
+            DiscordPatchGameSubscription.guild_id == guild_id,
+            DiscordPatchGameSubscription.game_id == game_id,
+        )
+        .returning(DiscordPatchGameSubscription.id)
+    )
 
 
 def unsubscribe_patch_game(
@@ -121,14 +157,7 @@ def unsubscribe_patch_game(
     삭제했으면 True, 기존 구독이 없으면 False.
     """
 
-    statement = (
-        delete(DiscordPatchGameSubscription)
-        .where(
-            DiscordPatchGameSubscription.guild_id == guild_id,
-            DiscordPatchGameSubscription.game_id == game_id,
-        )
-        .returning(DiscordPatchGameSubscription.id)
-    )
+    statement = patch_removal_statement(guild_id, game_id)
 
     with SessionLocal.begin() as session:
         deleted_id = session.execute(

@@ -17,7 +17,7 @@ from game_data_platform.discord_price_notification_dispatcher import (
 from game_data_platform.discord_patch_subscription_service import (
     set_patch_channel,
     get_patch_channel,
-    subscribe_patch_game,
+    subscribe_patch_game_in_channel,
     unsubscribe_patch_game,
     get_subscribed_patch_games,
 )
@@ -32,13 +32,23 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 
+class SubscriptionCommandTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None:
+            return True
+        await interaction.response.send_message(
+            "구독 명령은 봇이 설치된 서버에서만 사용할 수 있습니다.", ephemeral=True,
+        )
+        return False
+
+
 class GameDataBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
 
         super().__init__(intents=intents)
 
-        self.tree = app_commands.CommandTree(self)
+        self.tree = SubscriptionCommandTree(self)
 
         # 서버 채널 패치노트 알림 Worker
         self.patch_notification_task: asyncio.Task | None = None
@@ -47,43 +57,19 @@ class GameDataBot(discord.Client):
         self.price_notification_task: asyncio.Task | None = None
 
     async def setup_hook(self):
-        # 개발 중에는 테스트 서버에만 명령어 등록
-        guild_id = int(os.environ["DISCORD_GUILD_ID"])
-        guild = discord.Object(id=guild_id)
-
-        self.tree.copy_global_to(guild=guild)
-
-        synced = await self.tree.sync(guild=guild)
-
-        print(f"Slash commands registered: {len(synced)}")
-
-        # 패치노트 서버 채널 알림 Worker
-        if os.getenv(
-            "DISCORD_PATCH_WORKER_ENABLED", "0"
-        ) == "1":
-            self.patch_notification_task = asyncio.create_task(
-                self.patch_notification_loop(),
-                name="discord-patch-notification-worker",
-            )
-            logger.info("Patch notification worker task created")
-        else:
-            logger.info("Patch notification worker disabled")
-
-        # Steam 목표 가격 개인 DM 알림 Worker
-        if os.getenv(
-            "DISCORD_PRICE_WORKER_ENABLED", "0"
-        ) == "1":
-            if (
-                self.price_notification_task is None
-                or self.price_notification_task.done()
-            ):
-                self.price_notification_task = asyncio.create_task(
-                    self.price_notification_loop(),
-                    name="discord-price-notification-worker",
-                )
-                logger.info("Price notification worker task created")
-        else:
-            logger.info("Price notification worker disabled")
+        # Register for server installations only; no subscription is created here.
+        synced = await self.tree.sync()
+        logger.info("Global server-only slash commands registered: %s", len(synced))
+        # Remove only the old test-guild overrides after global registration succeeds.
+        legacy = os.environ.get("DISCORD_GUILD_ID", "")
+        if legacy.isdecimal():
+            guild = discord.Object(id=int(legacy))
+            try:
+                if await self.tree.fetch_commands(guild=guild):
+                    self.tree.clear_commands(guild=guild)
+                    await self.tree.sync(guild=guild)
+            except (discord.NotFound, discord.Forbidden):
+                logger.warning("Could not clear obsolete commands from the legacy guild.")
 
     async def on_ready(self):
         print(f"Discord Bot connected: {self.user}")
@@ -178,10 +164,6 @@ class GameDataBot(discord.Client):
 bot = GameDataBot()
 
 
-@bot.tree.command(
-    name="상태확인",
-    description="봇 연결 상태를 확인합니다.",
-)
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(
         "봇이 정상적으로 연결되어 있습니다.",
@@ -189,16 +171,6 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(
-    name="패치채널설정",
-    description="서버의 공용 패치 알림 채널을 설정합니다.",
-)
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
-@app_commands.rename(channel="채널")
-@app_commands.describe(
-    channel="패치 알림을 받을 텍스트 채널",
-)
 async def patch_channel(
     interaction: discord.Interaction,
     channel: discord.TextChannel,
@@ -224,7 +196,7 @@ async def patch_channel(
         )
         return
 
-    # 3. Bot의 채널 접근, 메시지 전송 및 파일 첨부 권한 확인
+    # 3. Bot의 채널 접근 및 메시지 전송 권한 확인
     bot_member = interaction.guild.me
 
     if bot_member is None:
@@ -243,14 +215,6 @@ async def patch_channel(
         await interaction.response.send_message(
             "선택한 채널에 봇의 채널 보기 및 "
             "메시지 전송 권한이 필요합니다.",
-            ephemeral=True,
-        )
-        return
-
-    if not permissions.attach_files:
-        await interaction.response.send_message(
-            "긴 패치노트를 TXT 파일로 보내려면 선택한 채널에 "
-            "봇의 파일 첨부 권한이 필요합니다.",
             ephemeral=True,
         )
         return
@@ -299,6 +263,7 @@ async def patch_channel(
     name="패치구독",
     description="서버의 공용 패치 알림 게임을 구독합니다.",
 )
+@app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.rename(game="게임")
@@ -340,27 +305,26 @@ async def patch_subscribe(
         )
         return
 
+    if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message(
+            "스레드가 아닌 서버 텍스트 채널에서 구독해 주세요.", ephemeral=True
+        )
+        return
+
+    permissions = interaction.app_permissions
+    if not (permissions.view_channel and permissions.send_messages):
+        await interaction.response.send_message(
+            "이 채널에서 봇에 채널 보기와 메시지 보내기 권한을 주세요.",
+            ephemeral=True,
+        )
+        return
+
     await interaction.response.defer(
         ephemeral=True,
         thinking=True,
     )
 
     try:
-        # 3. 패치 채널 설정 여부 확인
-        channel_id = await asyncio.to_thread(
-            get_patch_channel,
-            interaction.guild_id,
-        )
-
-        if channel_id is None:
-            await interaction.followup.send(
-                "패치 알림 채널이 설정되지 않았습니다. "
-                "먼저 /패치채널설정 명령어를 실행해 주세요.",
-                ephemeral=True,
-            )
-            return
-
-        # 4. Steam App ID로 실제 DB game_id 확인
         games = await asyncio.to_thread(get_games)
 
         selected = next(
@@ -379,12 +343,20 @@ async def patch_subscribe(
             )
             return
 
-        # 5. 서버 단위 구독 등록
-        created = await asyncio.to_thread(
-            subscribe_patch_game,
+        created, current_channel = await asyncio.to_thread(
+            subscribe_patch_game_in_channel,
             interaction.guild_id,
+            interaction.channel.id,
             selected["game_id"],
         )
+        if current_channel != interaction.channel.id:
+            await interaction.followup.send(
+                f"이 서버의 기존 패치 알림 채널은 <#{current_channel}>입니다. "
+                "기존 구독의 채널을 바꾸지 않았습니다. 해당 채널에서 구독해 주세요.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
 
     except Exception:
         logger.exception("Patch game subscription error")
@@ -401,7 +373,7 @@ async def patch_subscribe(
 
     if created:
         message = (
-            f"✅ **{safe_name}** 패치 알림을 구독했습니다."
+            f"✅ **{safe_name}** 패치 알림을 구독했습니다. 다음 수집부터 반영됩니다."
         )
     else:
         message = (
@@ -418,6 +390,7 @@ async def patch_subscribe(
     name="패치해제",
     description="서버의 공용 패치 알림 게임 구독을 해제합니다.",
 )
+@app_commands.allowed_installs(guilds=True, users=False)
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.rename(game="게임")
@@ -519,12 +492,6 @@ async def patch_unsubscribe(
     )
 
 
-@bot.tree.command(
-    name="패치목록",
-    description="서버의 패치 알림 게임 구독 목록을 확인합니다.",
-)
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_guild=True)
 async def patch_subscriptions(
     interaction: discord.Interaction,
 ):
@@ -597,12 +564,6 @@ async def patch_subscriptions(
     )
 
 
-@bot.tree.command(
-    name="게임검색",
-    description="DB에 등록된 게임을 검색합니다.",
-)
-@app_commands.rename(name="게임명")
-@app_commands.describe(name="검색할 게임 이름")
 async def game(
     interaction: discord.Interaction,
     name: str,
@@ -708,6 +669,8 @@ def _safe_price_game_name(name: str) -> str:
     name="가격설정",
     description="Steam 게임의 목표 가격을 설정하거나 변경합니다.",
 )
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.guild_only()
 @app_commands.rename(game="게임", target_price="목표가격")
 @app_commands.describe(
     game="Steam 게임 이름 (전체 또는 일부)",
@@ -744,7 +707,7 @@ async def price_set(
 
         if error == "not_found":
             await interaction.followup.send(
-                "게임을 찾지 못했습니다. /게임검색 명령어로 검색해 주세요.",
+                "게임을 찾지 못했습니다. 등록된 Steam 게임의 정확한 이름을 입력해 주세요.",
                 ephemeral=True,
             )
             return
@@ -781,7 +744,7 @@ async def price_set(
         message = (
             f"✅ **{safe_name}** 목표 가격을 "
             f"**{target_price:,}원**으로 설정했습니다.\n"
-            "한국 Steam 스토어 가격을 기준으로 확인합니다."
+            "다음 수집부터 한국 Steam 스토어 가격을 확인합니다."
         )
     else:
         message = (
@@ -792,10 +755,6 @@ async def price_set(
     await interaction.followup.send(message, ephemeral=True)
 
 
-@bot.tree.command(
-    name="가격목록",
-    description="내 Steam 목표 가격 알림 구독 목록을 조회합니다.",
-)
 async def price_list(interaction: discord.Interaction):
     await interaction.response.defer(
         ephemeral=True,
@@ -845,6 +804,8 @@ async def price_list(interaction: discord.Interaction):
     name="가격해제",
     description="Steam 목표 가격 알림 구독을 해제합니다.",
 )
+@app_commands.allowed_installs(guilds=True, users=False)
+@app_commands.guild_only()
 @app_commands.rename(game="게임")
 @app_commands.describe(game="구독을 해제할 Steam 게임 이름")
 async def price_remove(
@@ -917,17 +878,8 @@ async def price_remove(
 
 def main():
     token = os.getenv("DISCORD_BOT_TOKEN")
-    guild_id = os.getenv("DISCORD_GUILD_ID")
-
     if not token:
-        raise RuntimeError(
-            "DISCORD_BOT_TOKEN is not configured"
-        )
-
-    if not guild_id or not guild_id.isdecimal():
-        raise RuntimeError(
-            "DISCORD_GUILD_ID is not configured correctly"
-        )
+        raise RuntimeError("DISCORD_BOT_TOKEN is not configured")
 
     bot.run(token)
 

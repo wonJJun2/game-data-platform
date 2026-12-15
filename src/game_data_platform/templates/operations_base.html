@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko"{% if theme %} data-theme="{{ theme }}"{% endif %}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}알림 구독{% endblock %}</title>
+<style>
+@font-face{font-family:Pretendard;src:url(/pretendard.woff2) format("woff2");font-weight:45 920;font-display:swap}
+:root{color-scheme:light dark;--bg:light-dark(#f3f5f7,#13161b);--surface:light-dark(#ffffff,#1c2027);--soft:light-dark(#f5f7f9,#272c35);--hover:light-dark(#e8ecf0,#323945);--line:light-dark(#edf0f3,#2b313a);--ink:light-dark(#1c222b,#f1f3f6);--text:light-dark(#414b59,#cbd1d9);--muted:light-dark(#67717f,#9ca6b3);--disabled:light-dark(#6f7987,#929ca9);--blue:light-dark(#2f66c8,#8ab1f7);--primary:light-dark(#2f66c8,#3a6cc9);--primary-hover:light-dark(#2654a8,#3260b5);--tint:light-dark(#eaf0fb,#202f4b);--tint-ink:light-dark(#2654a8,#b3ccfa);--notice:light-dark(#e6eaee,#282e38);--field:light-dark(#ffffff,#15181e);--edge:light-dark(#8a94a1,#747f8e);--dot-off:light-dark(#9aa3af,#7b8594);--logo:light-dark(#eef1f4,#2b313b);--emblem:light-dark(#4a4c4e,#dde2e9)}
+[data-theme=light]{color-scheme:light}[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:400 15px/1.55 Pretendard,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif;letter-spacing:-.01em;word-break:keep-all;overflow-wrap:anywhere;-webkit-font-smoothing:antialiased}
+p,h1,h2,h3,dl,dd,ul{margin:0}
+h1,h2,h3{color:var(--ink);letter-spacing:-.025em}
+h1{font-size:26px;line-height:1.35;font-weight:700}h2{font-size:17px;line-height:1.4;font-weight:650}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.wrap{max-width:1000px;margin:auto;padding:0 24px}.narrow{max-width:488px}
+.bar .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.brand{font-size:15px;font-weight:650;color:var(--ink);text-decoration:none}
+main.wrap{padding-block:20px 64px}
+.muted{color:var(--muted)}.small{font-size:14px}
+.num{font-variant-numeric:tabular-nums}
+.button{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 13px;border:0;border-radius:9px;background:var(--soft);color:var(--text);font:inherit;font-size:14px;font-weight:550;text-decoration:none;white-space:nowrap;cursor:pointer;transition:background .15s}
+.button:hover{background:var(--hover)}
+.button.primary{background:var(--primary);color:#fff}.button.primary:hover{background:var(--primary-hover)}
+.button.plain{background:none;color:var(--muted)}.button.plain:hover{background:var(--hover)}
+.bar nav{display:flex;margin-right:-13px}.to-light{display:none}
+[data-theme=dark] .to-light{display:inline-flex}[data-theme=dark] .to-dark{display:none}
+@media(prefers-color-scheme:dark){:root:not([data-theme]) .to-light{display:inline-flex}:root:not([data-theme]) .to-dark{display:none}}
+.button[disabled]{color:var(--disabled);cursor:not-allowed}.button[disabled]:hover{background:var(--soft)}
+.notice{margin-top:20px;padding:14px 18px;border-radius:12px;background:var(--notice);color:var(--text)}.notice strong{font-weight:650;color:var(--ink)}
+.notice.done{background:var(--tint);color:var(--tint-ink);font-weight:550}
+.panel{background:var(--surface);border-radius:18px;box-shadow:0 1px 2px rgba(28,34,43,.04),0 6px 24px rgba(28,34,43,.035)}
+.thumb{display:grid;place-items:center;flex:none;width:92px;height:43px;border-radius:8px;background:var(--tint);object-fit:cover;color:var(--blue);font-size:17px;font-weight:650}
+.logo{padding:5px;background:var(--logo);color:var(--emblem)}
+@media(max-width:860px){.wrap{padding:0 16px}.bar .wrap{height:56px}main.wrap{padding-block:12px 48px}h1{font-size:24px}.button{min-height:44px;font-size:15px}}
+{% block style %}{% endblock %}
+</style></head><body>
+<header class="bar"><div class="wrap">
+<a class="brand" href="/">Game Data Platform</a>
+<nav><form method="post" action="/theme"><button class="button plain to-dark" name="theme" value="dark">다크 모드</button><button class="button plain to-light" name="theme" value="light">라이트 모드</button></form>
+{% if session %}<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="button plain">로그아웃</button></form>{% endif %}</nav>
+</div></header>
+{% block main %}{% endblock %}
+</body></html>

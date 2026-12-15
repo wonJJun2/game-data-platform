@@ -810,6 +810,8 @@ class DiscordPatchNotificationOutbox(Base):
         nullable=True,
     )
 
+    season_delivery_progress: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     __table_args__ = (
         UniqueConstraint(
             "patch_id",

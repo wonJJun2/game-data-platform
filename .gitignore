@@ -15,3 +15,5 @@ player_counts.jsonl
 .env
 
 logs/
+
+backups/

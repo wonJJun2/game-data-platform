@@ -177,6 +177,16 @@ def _lock_owned_job(session, notification_id, attempt_count):
     return job, now
 
 
+def save_season_delivery_progress(notification_id: int, attempt_count: int, progress: dict) -> bool:
+    """Fence a durable Discord checkpoint to the currently owned outbox lease."""
+    with SessionLocal.begin() as session:
+        job, _ = _lock_owned_job(session, notification_id, attempt_count)
+        if job is None:
+            return False
+        job.season_delivery_progress = progress
+    return True
+
+
 def mark_patch_notification_sent(
     notification_id: int,
     attempt_count: int,

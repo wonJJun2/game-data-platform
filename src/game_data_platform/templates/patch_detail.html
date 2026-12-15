@@ -58,7 +58,14 @@
                 )
             %}
 
-            {% if processing_completed %}
+            {% if patch.translation_status == "purged" %}
+
+                <p class="empty-message">
+                    보관 기간 30일이 지나 본문과 요약을 비웠습니다.
+                    원문은 아래 공식 페이지에서 확인할 수 있습니다.
+                </p>
+
+            {% elif processing_completed %}
 
                 <form
                     method="post"
@@ -88,6 +95,7 @@
 
             {% endif %}
 
+            {% if patch.translation_status != "purged" %}
             <div class="processing-status">
                 <span>
                     번역:
@@ -99,6 +107,7 @@
                     {{ patch.summary_status or "미처리" }}
                 </span>
             </div>
+            {% endif %}
 
         </div>
 
