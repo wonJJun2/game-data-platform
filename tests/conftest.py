@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import socket
@@ -129,3 +130,38 @@ def isolated_postgres():
                 connection.execute(DropSchema(schema))
     finally:
         engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def no_compose_database(monkeypatch):
+    """The socket guards do not cover `docker compose exec`; stop it here."""
+    from game_data_platform import compose_db
+
+    def stopped(script, timeout=10):
+        raise compose_db.DatabaseUnavailable("Compose database is disabled in tests")
+
+    monkeypatch.setattr(compose_db, "run_script", stopped)
+
+
+@pytest.fixture
+def compose_database(isolated_postgres, monkeypatch, no_compose_database):
+    """Run the host tools' exact psql scripts in the disposable schema instead."""
+    from game_data_platform import compose_db
+
+    def run_script(script, timeout=10):
+        output = []
+        try:
+            with isolated_postgres.connect() as connection:
+                connection.autocommit = True
+                cursor = connection.execute(script)
+                while True:
+                    if cursor.description:
+                        output += [json.dumps(row[0]) for row in cursor.fetchall()]
+                    if not cursor.nextset():
+                        break
+        except psycopg.Error as exc:
+            raise compose_db.DatabaseUnavailable(type(exc).__name__) from exc
+        return "\n".join(output)
+
+    monkeypatch.setattr(compose_db, "run_script", run_script)
+    return isolated_postgres

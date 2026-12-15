@@ -1,0 +1,97 @@
+{% extends "operations_base.html" %}
+{% block style %}
+.state{display:flex;align-items:center;gap:7px;margin-top:4px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--blue)}.dot.off{background:var(--dot-off)}
+.setup{display:flex;align-items:center;justify-content:space-between;gap:12px 20px;flex-wrap:wrap}
+section{margin-top:32px}
+.title{display:flex;align-items:baseline;gap:7px;padding:0 4px 11px}
+.title .count{color:var(--blue);font-weight:650;font-size:17px}.title .small{margin-left:auto}
+table{width:100%;border-collapse:collapse}
+th{padding:15px 12px 9px;font-size:13px;font-weight:500;color:var(--muted);text-align:left;white-space:nowrap}
+td{padding:15px 12px;border-top:1px solid var(--line);vertical-align:middle}
+tbody tr:first-child td{border-top:0}
+th:first-child,td:first-child{padding-left:22px}th:last-child,td:last-child{padding-right:22px}
+.game{display:flex;align-items:center;gap:14px;min-width:0}.name{font-size:16px;line-height:1.4;font-weight:600;color:var(--ink);letter-spacing:-.02em}
+.id{font-size:13px;color:var(--muted);text-decoration:none;white-space:nowrap}a.id:hover{color:var(--blue);text-decoration:underline}
+.right{text-align:right}.money{white-space:nowrap}.money b{font-size:16px;font-weight:600;color:var(--ink)}
+.money .sub{display:block;font-size:13px;color:var(--muted)}.money .hit{color:var(--blue);font-weight:600}
+.time{font-size:14px;white-space:nowrap}
+.actions{display:flex;justify-content:flex-end;gap:6px}
+.empty{padding:44px 24px;text-align:center;color:var(--muted)}.empty strong{display:block;margin-bottom:3px;font-size:16px;font-weight:600;color:var(--ink)}.empty code{font:inherit;color:var(--text);font-weight:600;white-space:nowrap}
+.runs{padding:20px 22px}.runs dl{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+.runs dt{font-size:13px;color:var(--muted)}.runs dd{margin-top:2px;color:var(--ink);font-weight:500}
+.fail{margin-top:18px;padding:14px 16px;border-radius:12px;background:var(--soft)}.fail h3{font-size:14px;font-weight:600}.fail ul{margin-top:4px;padding-left:18px;font-size:14px}
+@media(max-width:860px){
+section{margin-top:28px}
+table,tbody{display:block}thead{display:none}
+tr{display:grid;grid-template-columns:1fr 1fr;padding:18px 16px 16px;border-top:1px solid var(--line)}tbody tr:first-child{border-top:0}
+td,td:first-child,td:last-child,td.right{display:block;padding:0;border:0;grid-column:1/-1;text-align:left}
+td.money{grid-column:auto;margin-top:14px;padding:12px 14px;background:var(--soft);border-radius:12px 0 0 12px}td.money+td.money{border-radius:0 12px 12px 0}
+td.money:before{content:attr(data-label);display:block;font-size:13px;color:var(--muted)}.money b{font-size:18px}
+.thumb{width:99px;height:46px}.name{font-size:17px}
+.time{margin-top:10px!important;font-size:13px;color:var(--muted)}
+.patches tr{grid-template-columns:1fr auto;align-items:center}.patches td.status,.patches td:last-child{grid-column:auto;margin-top:12px}.patches .status{font-size:14px}.patches .actions{margin:0}.patches .button{padding:0 18px}
+.actions{margin-top:14px;gap:8px}.actions .button{flex:1}
+.runs{padding:18px 16px}.runs dl{grid-template-columns:1fr;gap:12px}
+}
+@media(max-width:374px){.thumb{width:69px;height:32px;border-radius:6px}.game{gap:11px}}
+{% endblock %}
+{% macro thumb(row) %}{% if row.image == "overwatch" %}{% with logo_class = "thumb" %}{% include "operations_overwatch.svg" %}{% endwith %}{% elif row.image %}<img class="thumb" src="{{ row.image }}" alt="" width="92" height="43" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="thumb" aria-hidden="true">{{ row.game[:1] }}</span>{% endif %}{% endmacro %}
+{% macro action(href, label, name) -%}
+{% if can_manage %}<a class="button" href="{{ href }}" aria-label="{{ name }} {{ label }}">{{ label }}</a>
+{% else %}<button class="button" type="button" disabled>{{ label }}</button>{% endif %}
+{%- endmacro %}
+{% block main %}
+<main class="wrap">
+<h1>알림 구독</h1>
+<p class="state muted small num"><span class="dot{% if roster.state != 'live' %} off{% endif %}" aria-hidden="true"></span>
+{%- if roster.state == "live" %}DB 연결됨 · {{ roster.observed }} 조회
+{%- elif roster.state == "cached" %}DB 연결 안 됨 · {{ roster.observed or "시각 미상" }} 저장본
+{%- else %}DB 연결 안 됨{% endif %}</p>
+{% if flash %}<p class="notice done" role="status">{{ flash }}</p>{% endif %}
+{% if roster.state == "cached" %}<p class="notice" role="status"><strong>마지막 저장본을 보고 있습니다.</strong> 현재 구독과 다를 수 있고, DB가 켜질 때까지 변경할 수 없습니다.</p>
+{% elif roster.state == "offline" %}<p class="notice" role="status"><strong>DB에 연결할 수 없고 저장본도 없습니다.</strong> DB를 켠 뒤 새로고침해 주세요.</p>
+{% elif not configured %}<div class="notice setup"><p><strong>관리자 비밀번호를 정하면 바로 관리할 수 있습니다.</strong> 목표가 변경과 구독 취소가 열립니다.</p><a class="button primary" href="/setup">비밀번호 정하기</a></div>{% endif %}
+
+<section aria-labelledby="price-title">
+<div class="title"><h2 id="price-title">가격 알림</h2>{% if roster.state != "offline" %}<span class="count num">{{ roster.price|length }}</span>{% endif %}<span class="muted small">개인 메시지로 발송</span></div>
+<div class="panel">
+{% if roster.price %}
+<table role="table"><thead><tr><th scope="col">게임 · 구독자 ID</th><th scope="col" class="right">목표가</th><th scope="col" class="right">최근 관측가</th><th scope="col">확인 시각</th><th scope="col" class="right">관리</th></tr></thead>
+<tbody>{% for row in roster.price %}<tr role="row">
+<td role="cell"><div class="game">{{ thumb(row) }}<div><div class="name">{{ row.game }}</div><span class="id num">구독자 {{ row.owner_full or row.owner }}</span></div></div></td>
+<td role="cell" class="right money num" data-label="목표가"><b>{{ row.target }}</b></td>
+<td role="cell" class="right money num" data-label="최근 관측가"><b>{{ row.current or "기록 없음" }}</b>{% if row.reached %}<span class="sub hit">목표가 도달</span>{% elif row.gap %}<span class="sub">{{ row.gap }} 높음</span>{% endif %}</td>
+<td role="cell" class="time num">{{ row.observed ~ " 확인" if row.observed else "확인 기록 없음" }}</td>
+<td role="cell"><div class="actions">{{ action("/price/%s/target"|format(row.id), "목표가 변경", row.game) }}{{ action("/price/%s/cancel"|format(row.id), "구독 취소", row.game) }}</div></td>
+</tr>{% endfor %}</tbody></table>
+{% elif roster.state == "offline" %}<p class="empty">구독을 확인할 수 없습니다.</p>
+{% else %}<p class="empty"><strong>가격 알림 구독이 없습니다</strong>Discord에서 <code>/가격설정</code>으로 추가해 주세요.</p>{% endif %}
+</div></section>
+
+<section aria-labelledby="patch-title">
+<div class="title"><h2 id="patch-title">패치노트</h2>{% if roster.state != "offline" %}<span class="count num">{{ roster.patch|length }}</span>{% endif %}<span class="muted small">Discord 채널로 발송</span></div>
+<div class="panel">
+{% if roster.patch %}
+<table class="patches" role="table"><thead><tr><th scope="col">게임 · 채널 ID</th><th scope="col">구독 상태</th><th scope="col" class="right">관리</th></tr></thead>
+<tbody>{% for row in roster.patch %}<tr role="row">
+<td role="cell"><div class="game">{{ thumb(row) }}<div><div class="name">{{ row.game }}</div>{% if row.channel_url %}<a class="id num" href="{{ row.channel_url }}" target="_blank" rel="noopener noreferrer" aria-label="Discord에서 채널 {{ row.channel_full }} 열기">채널 {{ row.channel_full }} ↗</a>{% else %}<span class="id num">채널 {{ row.channel }}</span>{% endif %}</div></div></td>
+<td role="cell" class="status">{{ "구독 중" if row.ready else "시작 기준 없음 · 발송되지 않음" }}</td>
+<td role="cell"><div class="actions">{{ action("/patch/%s/cancel"|format(row.id), "구독 취소", row.game) }}</div></td>
+</tr>{% endfor %}</tbody></table>
+{% elif roster.state == "offline" %}<p class="empty">구독을 확인할 수 없습니다.</p>
+{% else %}<p class="empty"><strong>패치노트 구독이 없습니다</strong>Discord에서 <code>/패치구독</code>으로 추가해 주세요.</p>{% endif %}
+</div></section>
+
+<section aria-labelledby="runs-title">
+<div class="title"><h2 id="runs-title">수동 수집 결과</h2><span class="muted small">Airflow 예약 수집 제외</span></div>
+<div class="panel runs">
+<dl class="num">
+<div><dt>마지막 성공</dt><dd>{{ last_success or "성공 기록 없음" }}</dd></div>
+<div><dt>최근 실행</dt><dd>{{ latest_at or "실행 기록 없음" }}{% if latest_at and code is none %} · 종료 기록 없음{% endif %}</dd></div>
+{% if result %}<div><dt>최근 실행 처리</dt><dd>가격 확인 {{ result.get("price", {}).get("success", 0) }} · 패치 알림 {{ result.get("patch_delivery", {}).get("sent", 0) }} · 가격 알림 {{ result.get("price_delivery", {}).get("sent", 0) }}</dd></div>{% endif %}
+</dl>
+{% if failures %}<div class="fail"><h3>최근 실행의 실패</h3><ul>{% for failure in failures %}<li>{{ failure }}</li>{% endfor %}</ul></div>{% endif %}
+</div></section>
+</main>
+{% endblock %}

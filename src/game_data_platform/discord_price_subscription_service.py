@@ -4,7 +4,7 @@ Price subscriptions are independent of patch subscriptions.
 Only Korean Steam store prices (KRW) are supported for now.
 """
 
-from sqlalchemy import delete, or_, select, func
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from game_data_platform.database import SessionLocal
@@ -37,6 +37,60 @@ def _validate_country_code(country_code: str) -> str:
     return normalized
 
 
+def _rearmed_target(target_price) -> dict:
+    """Columns written whenever a target changes or a subscription is reactivated."""
+    return {
+        "target_price": target_price,
+        "is_active": True,
+        "is_armed": True,
+        "alert_generation": DiscordPriceSubscription.alert_generation + 1,
+        "updated_at": func.now(),
+    }
+
+
+def price_target_change_statement(
+    discord_user_id: int,
+    game_id: int,
+    target_price: int,
+    country_code: str = "KR",
+):
+    """Change the target of an active subscription without ever creating one.
+
+    The operations dashboard uses this so that a subscription cancelled in
+    Discord in the meantime is not brought back by a stale form.
+    """
+    _validate_target_price(target_price)
+    return (
+        update(DiscordPriceSubscription)
+        .where(
+            DiscordPriceSubscription.discord_user_id == discord_user_id,
+            DiscordPriceSubscription.game_id == game_id,
+            DiscordPriceSubscription.country_code == _validate_country_code(country_code),
+            DiscordPriceSubscription.is_active.is_(True),
+            DiscordPriceSubscription.target_price.is_distinct_from(target_price),
+        )
+        .values(**_rearmed_target(target_price))
+        .returning(DiscordPriceSubscription.id)
+    )
+
+
+def price_removal_statement(
+    discord_user_id: int,
+    game_id: int,
+    country_code: str = "KR",
+):
+    """The single definition of cancelling a price subscription (bot and dashboard)."""
+    return (
+        delete(DiscordPriceSubscription)
+        .where(
+            DiscordPriceSubscription.discord_user_id == discord_user_id,
+            DiscordPriceSubscription.game_id == game_id,
+            DiscordPriceSubscription.country_code == _validate_country_code(country_code),
+        )
+        .returning(DiscordPriceSubscription.id)
+    )
+
+
 def set_price_subscription(
     discord_user_id: int,
     game_id: int,
@@ -64,13 +118,7 @@ def set_price_subscription(
 
     statement = statement.on_conflict_do_update(
         constraint="uq_discord_price_subscriptions_user_game_country",
-        set_={
-            "target_price": statement.excluded.target_price,
-            "is_active": True,
-            "is_armed": True,
-            "alert_generation": DiscordPriceSubscription.alert_generation + 1,
-            "updated_at": func.now(),
-        },
+        set_=_rearmed_target(statement.excluded.target_price),
         where=or_(
             DiscordPriceSubscription.target_price.is_distinct_from(
                 statement.excluded.target_price
@@ -126,16 +174,7 @@ def remove_price_subscription(
     country_code: str = "KR",
 ) -> bool:
     """Remove a price subscription. Returns True only if a row was removed."""
-    country_code = _validate_country_code(country_code)
-    statement = (
-        delete(DiscordPriceSubscription)
-        .where(
-            DiscordPriceSubscription.discord_user_id == discord_user_id,
-            DiscordPriceSubscription.game_id == game_id,
-            DiscordPriceSubscription.country_code == country_code,
-        )
-        .returning(DiscordPriceSubscription.id)
-    )
+    statement = price_removal_statement(discord_user_id, game_id, country_code)
 
     with SessionLocal.begin() as session:
         removed_id = session.execute(statement).scalar_one_or_none()

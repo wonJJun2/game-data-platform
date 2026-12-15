@@ -47,6 +47,21 @@ def get_game(game_id: int):
             "header_image_url": game.header_image_url,
         }
 
+def _not_purged(provider: str, key: str) -> str:
+    """SQL condition: retention has not expired this patch (see retention.py).
+
+    Without it, collecting an old patch again would refill its texts.
+    """
+    return f"""NOT EXISTS (
+            SELECT 1
+            FROM game_patches kept
+            JOIN game_patch_processing marker ON marker.patch_id = kept.id
+            WHERE kept.source_provider = {provider}
+              AND kept.source_key = {key}
+              AND marker.translation_status = 'purged'
+        )"""
+
+
 def get_steam_news_anchor(game_id: int) -> tuple[datetime, set[str]] | None:
     """Read all stored IDs at the newest publication timestamp for this game."""
     latest = select(func.max(SteamNews.published_at)).where(SteamNews.game_id == game_id)
@@ -149,7 +164,11 @@ def get_undetected_steam_news(
             ON pd.news_id = sn.id
         WHERE
             pd.news_id IS NULL
-            OR pd.detector_version <> %s
+            OR (
+                pd.detector_version <> %s
+                -- Emptied by retention: keep the earlier decision.
+                AND sn.contents IS DISTINCT FROM ''
+            )
         ORDER BY sn.published_at ASC
     """
 
@@ -213,7 +232,7 @@ def save_overwatch_patch_note(
 ) -> bool:
     if not data["content_text"].strip():
         raise ValueError("Empty Overwatch patch body")
-    query = """
+    query = f"""
         INSERT INTO overwatch_patch_notes (
             source_patch_id,
             locale,
@@ -242,7 +261,8 @@ def save_overwatch_patch_note(
             detected_language = EXCLUDED.detected_language,
             source_url = EXCLUDED.source_url,
             collected_at = NOW()
-        WHERE
+        WHERE {_not_purged("'blizzard'", "EXCLUDED.source_patch_id")}
+        AND (
             overwatch_patch_notes.source_date
                 IS DISTINCT FROM EXCLUDED.source_date
             OR overwatch_patch_notes.label_text
@@ -257,6 +277,7 @@ def save_overwatch_patch_note(
                 IS DISTINCT FROM EXCLUDED.detected_language
             OR overwatch_patch_notes.source_url
                 IS DISTINCT FROM EXCLUDED.source_url
+        )
         RETURNING id
     """
 
@@ -286,7 +307,7 @@ def save_overwatch_patch_note(
 def save_pubg_patch_note(
     data: dict,
 ) -> bool:
-    query = """
+    query = f"""
         INSERT INTO pubg_patch_notes (
             source_patch_id,
             locale,
@@ -313,7 +334,8 @@ def save_pubg_patch_note(
             detected_language = EXCLUDED.detected_language,
             source_url = EXCLUDED.source_url,
             collected_at = NOW()
-        WHERE
+        WHERE {_not_purged("'pubg'", "EXCLUDED.source_patch_id")}
+        AND (
             pubg_patch_notes.source_date
                 IS DISTINCT FROM EXCLUDED.source_date
             OR pubg_patch_notes.title
@@ -326,6 +348,7 @@ def save_pubg_patch_note(
                 IS DISTINCT FROM EXCLUDED.detected_language
             OR pubg_patch_notes.source_url
                 IS DISTINCT FROM EXCLUDED.source_url
+        )
         RETURNING id
     """
 
@@ -354,7 +377,7 @@ def save_pubg_patch_note(
 def save_game_patch(
     data: dict,
 ) -> bool:
-    query = """
+    query = f"""
         INSERT INTO game_patches (
             game_id,
             source_provider,
@@ -385,7 +408,8 @@ def save_game_patch(
             content_text = EXCLUDED.content_text,
             source_url = EXCLUDED.source_url,
             synced_at = NOW()
-                    WHERE
+        WHERE {_not_purged("EXCLUDED.source_provider", "EXCLUDED.source_key")}
+        AND (
             game_patches.game_id
                 IS DISTINCT FROM EXCLUDED.game_id
             OR game_patches.source_locale
@@ -402,6 +426,7 @@ def save_game_patch(
                 IS DISTINCT FROM EXCLUDED.content_text
             OR game_patches.source_url
                 IS DISTINCT FROM EXCLUDED.source_url
+        )
         RETURNING id
     """
 
@@ -450,6 +475,8 @@ def get_detected_steam_patches(
             ON g.game_id = sn.game_id
         WHERE pd.is_patch = true
             AND pd.detector_version = %s
+            -- Emptied by retention: already synced, and its PUBG link is gone.
+            AND sn.contents IS DISTINCT FROM ''
         ORDER BY sn.published_at ASC
     """
 

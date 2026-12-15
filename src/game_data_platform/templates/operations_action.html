@@ -1,0 +1,75 @@
+{% extends "operations_base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block style %}
+main.narrow{padding-top:32px}
+.panel{padding:32px}.panel h1{font-size:22px}.panel>*+*{margin-top:20px}
+.hero{display:block;width:100%;height:auto;aspect-ratio:460/215;object-fit:cover;border-radius:12px}.hero.logo{height:120px;aspect-ratio:auto;padding:18px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:9px 24px}dt{color:var(--muted)}dd{text-align:right;font-weight:550;color:var(--ink)}dd .small{display:block;font-weight:400}
+.impact{padding:16px 18px;border-radius:12px;background:var(--soft)}.impact strong{font-weight:600;color:var(--ink)}
+.impact ul{margin-top:6px;padding-left:18px;font-size:14px}.impact li+li{margin-top:5px}
+label{display:block;font-size:14px;font-weight:550;color:var(--ink)}
+input:not([type=hidden]){display:block;width:100%;height:52px;margin-top:7px;padding:0 16px;border:1px solid var(--edge);border-radius:12px;background:var(--field);color:var(--ink);font:inherit;font-size:18px;font-weight:500}
+input:not([type=hidden]):focus{outline:2px solid var(--blue);outline-offset:-1px}
+.buttons{display:flex;flex-direction:column;gap:8px;margin-top:24px}.buttons .button{min-height:50px;border-radius:12px;font-size:16px;font-weight:600}
+.error{margin-top:8px;font-size:14px;font-weight:600;color:var(--ink)}#help{margin-top:8px}
+@media(max-width:860px){main.narrow{padding-top:8px}.panel{padding:24px 20px}}
+{% endblock %}
+{% block main %}
+<main class="wrap narrow"><section class="panel">
+<h1>{{ title }}</h1>
+{% if row and row.image == "overwatch" %}{% with logo_class = "hero" %}{% include "operations_overwatch.svg" %}{% endwith %}{% elif row and row.image %}<img class="hero" src="{{ row.image }}" alt="" width="460" height="215" referrerpolicy="no-referrer">{% endif %}
+{% if view == "login" %}
+<form method="post" action="/login">
+<label for="password">비밀번호</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required autofocus{% if error %} aria-describedby="error" aria-invalid="true"{% endif %}>
+{% if error %}<p class="error" id="error" role="alert">{{ error }}</p>{% endif %}
+<div class="buttons"><button class="button primary">로그인</button></div>
+</form>
+{% elif view == "setup" %}
+<p class="muted">이 대시보드에서 구독을 변경하고 취소할 때 쓰는 비밀번호입니다.</p>
+<form method="post" action="/setup">
+<label for="password">새 비밀번호 ({{ minimum }}자 이상)</label>
+<input id="password" name="password" type="password" autocomplete="new-password" minlength="{{ minimum }}" required autofocus{% if error %} aria-describedby="error" aria-invalid="true"{% endif %}>
+<label for="repeat" style="margin-top:16px">한 번 더 입력</label>
+<input id="repeat" name="repeat" type="password" autocomplete="new-password" required>
+{% if error %}<p class="error" id="error" role="alert">{{ error }}</p>{% endif %}
+<div class="buttons"><button class="button primary">저장하고 관리 시작</button><a class="button" href="/">돌아가기</a></div>
+</form>
+{% elif view == "cancel" %}
+<dl class="num">
+<dt>게임</dt><dd>{{ row.game }}</dd>
+{% if kind == "price" %}<dt>구독자 ID</dt><dd>{{ row.owner_full }}</dd><dt>목표가</dt><dd>{{ row.target }}</dd>
+{% else %}<dt>채널 ID</dt><dd>{{ row.channel_full }}</dd>{% endif %}
+</dl>
+<div class="impact"><strong>취소하면</strong>
+<ul>
+{% if kind == "price" %}
+<li>이 구독자는 {{ row.game }} 가격 알림을 더 이상 받지 않습니다.</li>
+<li>대기 중인 알림 {{ row.impact.open }}건과 이 구독의 발송 기록 {{ row.impact.sent }}건도 함께 삭제됩니다.</li>
+<li>다시 받으려면 구독자가 Discord에서 /가격설정을 실행해야 합니다.</li>
+{% else %}
+<li>이 채널에 {{ row.game }} 패치노트를 더 이상 보내지 않습니다. 같은 채널의 다른 게임 구독은 유지됩니다.</li>
+<li>대기 중인 알림 {{ row.impact.open }}건은 발송되지 않습니다. 발송 기록 {{ row.impact.sent }}건은 유지됩니다.</li>
+<li>다시 구독하면 그 이후에 수집된 패치부터 받습니다.</li>
+{% endif %}
+<li>이미 전송이 시작된 메시지는 막지 못할 수 있습니다.</li>
+</ul></div>
+<form method="post" action="/{{ kind }}/{{ row.id }}/cancel"><input type="hidden" name="csrf" value="{{ session.csrf }}">
+<div class="buttons"><button class="button primary">구독 취소하기</button><a class="button" href="/">취소하지 않고 돌아가기</a></div></form>
+{% elif view == "target" %}
+<dl class="num">
+<dt>게임</dt><dd>{{ row.game }}</dd><dt>구독자 ID</dt><dd>{{ row.owner_full }}</dd>
+<dt>현재 목표가</dt><dd>{{ row.target }}</dd><dt>최근 관측가</dt><dd>{{ row.current or "기록 없음" }}{% if row.observed %} <span class="muted small">{{ row.observed }} 확인</span>{% endif %}</dd>
+</dl>
+<form method="post" action="/price/{{ row.id }}/target"><input type="hidden" name="csrf" value="{{ session.csrf }}">
+<label for="target">새 목표가 (원, KRW)</label>
+<input class="num" id="target" name="target" inputmode="numeric" autocomplete="off" required value="{{ value }}" aria-describedby="help{% if error %} error{% endif %}"{% if error %} aria-invalid="true"{% endif %}>
+{% if error %}<p class="error" id="error" role="alert">{{ error }}</p>{% endif %}
+<p class="muted small" id="help">다음 가격 수집 때 새 목표가로 판정합니다.{% if row.impact.open %} 이전 목표가로 대기 중인 알림 {{ row.impact.open }}건은 발송되지 않습니다.{% endif %}</p>
+<div class="buttons"><button class="button primary">목표가 저장</button><a class="button" href="/">돌아가기</a></div></form>
+{% else %}
+<p>{{ body }}</p>
+<div class="buttons"><a class="button primary" href="/">구독 목록으로</a></div>
+{% endif %}
+</section></main>
+{% endblock %}

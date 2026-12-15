@@ -92,13 +92,8 @@ def test_send_uses_revalidated_content(
 
     async def send(**kwargs):
         assert sessions.return_value.__exit__.call_count == 2
-        if use_attachment:
-            assert kwargs["file"].filename == "patch_2_ko.txt"
-            assert kwargs["file"].fp.read().decode("utf-8") == new_body
-            assert "첨부된 TXT" in kwargs["content"]
-        else:
-            assert "file" not in kwargs
-            assert new_body in kwargs["content"]
+        assert "file" not in kwargs and "content" not in kwargs
+        assert "최신 본문" in kwargs["embed"].description
         return SimpleNamespace(id=42)
 
     client.fetch_channel.side_effect = fetch
@@ -108,9 +103,9 @@ def test_send_uses_revalidated_content(
     client.fetch_channel.assert_awaited_once_with(4)
     channel.send.assert_awaited_once()
     message = channel.send.call_args.kwargs
-    assert eligible_patch["patch_title"] in message["content"]
-    assert eligible_patch["source_url"] in message["content"]
-    assert eligible_patch["translated_content"] not in message["content"]
+    assert eligible_patch["patch_title"] in message["embed"].title
+    assert eligible_patch["source_url"] == message["embed"].url
+    assert eligible_patch["translated_content"] not in message["embed"].description
     assert message["allowed_mentions"].to_dict() == {"parse": []}
     sql = str(session.execute.call_args.args[0].compile(
         dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
@@ -120,7 +115,7 @@ def test_send_uses_revalidated_content(
     assert "discord_patch_notification_outbox.lease_until > clock_timestamp()" in sql
     assert "game_patches.id > discord_patch_game_subscriptions.start_after_patch_id" in sql
     assert "discord_patch_channels.channel_id" in sql
-    assert "summary_status" not in sql
+    assert "summary_status" not in sql.split("WHERE", 1)[1]
 
 
 @pytest.mark.parametrize(("change", "expected", "delay"), [
@@ -216,7 +211,7 @@ def test_outbox_registration_preserves_readiness(eligible_patch, monkeypatch, ch
 @pytest.mark.parametrize(("view", "send", "attach", "manage", "error"), [
     (False, True, True, True, "채널 보기"),
     (True, False, True, True, "메시지 전송"),
-    (True, True, False, True, "파일 첨부"),
+    (True, True, False, True, None),
     (True, True, True, False, "서버 관리 권한"),
     (True, True, True, True, None),
 ])
@@ -237,7 +232,7 @@ def test_patch_channel_command_checks_permissions(
     )
     set_channel = Mock(return_value=True)
     monkeypatch.setattr(discord_bot, "set_patch_channel", set_channel)
-    asyncio.run(discord_bot.patch_channel.callback(interaction, channel))
+    asyncio.run(discord_bot.patch_channel(interaction, channel))
     if error is None:
         response.defer.assert_awaited_once()
         set_channel.assert_called_once_with(3, 4)
@@ -309,3 +304,76 @@ def test_channel_change_releases_claim_and_sends_on_next_attempt(
         assert job.status == "sent"
         assert job.sent_at is not None
         assert (job.attempt_count, job.delivery_attempt_count) == (2, 1)
+
+
+def test_summary_card_limits_and_invalid_link():
+    card = sender.format_patch_embed({
+        "game_name": "Example", "patch_title": "Patch 2.0",
+        "source_url": "https://example.test/patch_(2)",
+        "summary": "* Map update\n* Fixed @everyone\n* Performance\n* Omitted",
+    })
+    assert card.title == "Example · Patch 2.0"
+    assert card.url == "https://example.test/patch_(2)"
+    assert card.fields[0].value == "[전체 패치노트 보기](https://example.test/patch_%282%29)"
+    assert len(card.description.splitlines()) == 4
+    assert "@everyone" not in card.description and "Omitted" not in card.description
+    unsafe = sender.format_patch_embed({"source_url": "javascript:alert(1)"})
+    assert unsafe.url is None and not unsafe.fields
+
+
+def test_card_uses_translated_title_without_repeating_the_game():
+    card = sender.format_patch_embed({
+        "game_name": "Overwatch", "patch_title": "Overwatch Retail Patch Notes - December 9",
+        "translated_title": "오버워치 패치 노트 - 12월 9일", "summary": "* 변경",
+    })
+    assert card.title == "Overwatch 패치 노트 - 12월 9일"
+
+
+def test_card_without_summary_quotes_body_or_leaves_only_the_link():
+    quoted = sender.format_patch_embed({
+        "source_url": "https://example.test/p", "korean_content": "첫 줄\n\n둘째 줄\n셋째 줄\n넷째 줄",
+    })
+    assert quoted.description == "**본문 일부**\n• 첫 줄\n• 둘째 줄\n• 셋째 줄"
+    link_only = sender.format_patch_embed({"source_url": "https://example.test/p"})
+    assert link_only.description is None
+    assert "https://example.test/p" in link_only.fields[0].value
+
+
+def test_completed_summary_survives_markup_in_the_source(delivery_db, eligible_patch):
+    _, _, row = delivery_db
+    ready = {**eligible_patch, "content_text": "[p]Original patch body[/p]",
+             "summary_status": "completed", "summary": "* 요약"}
+    row.return_value = ready
+    assert sender.load_patch_notification_delivery(1, 3)["summary"] == "* 요약"
+    row.return_value = {**ready, "summary_status": "failed"}
+    assert sender.load_patch_notification_delivery(1, 3)["summary"] is None
+
+
+@pytest.mark.integration
+def test_same_patch_two_runs_send_only_once(isolated_postgres, discord_channel, monkeypatch):
+    from game_data_platform import storage
+    monkeypatch.setattr(storage, "get_connection", isolated_postgres.connect)
+    for module in (worker, sender, service):
+        monkeypatch.setattr(module, "SessionLocal", isolated_postgres.sessions)
+    with isolated_postgres.sessions.begin() as session:
+        session.add(Game(game_id=1, steam_app_id=730, name="Fixture", created_at=datetime.now(timezone.utc)))
+        session.add(DiscordPatchChannel(guild_id=3, channel_id=4))
+        session.flush()
+        session.add(GamePatch(
+            id=2, game_id=1, source_provider="test", source_key="patch",
+            source_language="ko", title="패치 2.0", content_text="한국어 패치 본문",
+            source_url="https://example.test/patch",
+        ))
+        session.add(DiscordPatchGameSubscription(guild_id=3, game_id=1, start_after_patch_id=0))
+        session.flush()
+        session.add(GamePatchProcessing(
+            patch_id=2, target_language="ko",
+            source_content_hash=make_content_hash("한국어 패치 본문"),
+            translation_status="skipped", summary_status="completed",
+            summary="- 밸런스 조정",
+        ))
+    client, channel = discord_channel
+    for index in range(2):
+        assert service.enqueue_pending_patch_notifications()["created"] == (1 - index)
+        assert asyncio.run(dispatcher.dispatch_one_patch_notification(client)) == ("sent" if not index else "empty")
+    channel.send.assert_awaited_once()
