@@ -7,16 +7,27 @@ from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from game_data_platform.database import SessionLocal
-from game_data_platform.models import Game, GamePatch, GamePatchProcessing, SteamNews
+from game_data_platform.models import DiscordPatchGameSubscription, Game, GamePatch, GamePatchProcessing, SteamNews
 from game_data_platform.text_utils import clean_patch_content, make_content_hash
 
 from psycopg.types.json import Jsonb
 
 def get_games():
-    statement = (
-        select(Game)
-        .order_by(Game.game_id)
+    return _list_games(select(Game))
+
+
+def get_subscribed_patch_games() -> list[dict]:
+    """Return each game once if at least one server subscribes to its patches."""
+    subscribed = (
+        select(DiscordPatchGameSubscription.id)
+        .where(DiscordPatchGameSubscription.game_id == Game.game_id)
+        .exists()
     )
+    return _list_games(select(Game).where(subscribed))
+
+
+def _list_games(statement):
+    statement = statement.order_by(Game.game_id)
 
     with SessionLocal() as session:
         games = session.scalars(statement).all()

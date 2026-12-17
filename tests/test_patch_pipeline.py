@@ -45,16 +45,17 @@ def test_patch_cli_prints_result_and_returns_exit_code(monkeypatch, capsys, stat
 
 
 @pytest.mark.parametrize(("failed_stage", "unreached"), [
-    ("get_games", ["collect_news", "process_patch_detection", "sync_game_patches"]),
+    ("get_subscribed_patch_games", ["collect_news", "process_patch_detection", "sync_game_patches"]),
     ("collect_news", ["process_patch_detection", "sync_game_patches"]),
     ("process_patch_detection", ["collect_pubg_patch_notes", "sync_game_patches"]),
     ("sync_game_patches", ["run_patch_llm_processing"]),
     ("run_patch_llm_processing", []),
 ])
 def test_required_stage_errors_propagate(monkeypatch, failed_stage, unreached):
-    for stage in ("get_games", "collect_news", "process_patch_detection", "collect_pubg_patch_notes",
+    for stage in ("get_subscribed_patch_games", "collect_news", "process_patch_detection", "collect_pubg_patch_notes",
                   "collect_overwatch_patch_notes", "sync_game_patches", "run_patch_llm_processing"):
         monkeypatch.setattr(pipeline, stage, Mock())
+    pipeline.get_subscribed_patch_games.return_value = [{"steam_app_id": 578080}, {"steam_app_id": 2357570}]
     getattr(pipeline, failed_stage).side_effect = psycopg.OperationalError("private DB message")
     with pytest.raises(RuntimeError, match=r"database failure at .* \(OperationalError\)") as err:
         pipeline.run_patch_pipeline()
@@ -74,7 +75,11 @@ def test_required_stage_errors_propagate(monkeypatch, failed_stage, unreached):
     (["failed"], False, (False, False), "failed"),
 ])
 def test_external_failures_do_not_skip_backlog_stages(monkeypatch, steam_results, pubg_ok, ow_ok, expected):
-    monkeypatch.setattr(pipeline, "get_games", Mock(return_value=[{} for _ in steam_results]))
+    if len(steam_results) == 1:
+        steam_results = steam_results * 2
+    monkeypatch.setattr(pipeline, "get_subscribed_patch_games", Mock(return_value=[
+        {"steam_app_id": 578080}, {"steam_app_id": 2357570},
+    ]))
     monkeypatch.setattr(pipeline, "collect_news", Mock(return_value=[
         {"status": status, "inserted": 0} for status in steam_results
     ]))
@@ -274,7 +279,10 @@ def test_partial_pipeline_recovers_backlog_and_is_idempotent(isolated_postgres, 
             DiscordPatchChannel(guild_id=1, channel_id=2),
         ])
         session.flush()
-        session.add(DiscordPatchGameSubscription(guild_id=1, game_id=1, start_after_patch_id=0))
+        session.add_all([
+            DiscordPatchGameSubscription(guild_id=1, game_id=1, start_after_patch_id=0),
+            DiscordPatchGameSubscription(guild_id=1, game_id=2, start_after_patch_id=0),
+        ])
 
     assert storage.save_steam_news({
         "app_id": 2357570, "steam_gid": "10", "title": "News",
@@ -357,7 +365,9 @@ def test_overwatch_invalid_rescrape_preserves_existing_rows(isolated_postgres, m
 
 
 def test_partial_overwatch_locale_counts_as_collected_during_other_outages(monkeypatch):
-    monkeypatch.setattr(pipeline, "get_games", Mock(return_value=[{}]))
+    monkeypatch.setattr(pipeline, "get_subscribed_patch_games", Mock(return_value=[
+        {"steam_app_id": 578080}, {"steam_app_id": 2357570},
+    ]))
     monkeypatch.setattr(pipeline, "collect_news", Mock(return_value=[{"status": "failed"}]))
     monkeypatch.setattr(pipeline, "process_patch_detection", Mock())
     monkeypatch.setattr(pipeline, "collect_pubg_patch_notes", Mock(return_value={"failed": 1, "candidates": 1}))
@@ -374,3 +384,58 @@ def test_partial_overwatch_locale_counts_as_collected_during_other_outages(monke
 def test_storage_rejects_blank_overwatch_body_before_upsert():
     with pytest.raises(ValueError, match="Empty Overwatch patch body"):
         storage.save_overwatch_patch_note({"content_text": " \n\t"})
+
+
+@pytest.mark.parametrize("app_ids", [[], [730], [578080], [2357570], [578080, 2357570]])
+def test_patch_collectors_only_run_for_subscribed_games(monkeypatch, app_ids):
+    games = [{"steam_app_id": app_id} for app_id in app_ids]
+    monkeypatch.setattr(pipeline, "get_subscribed_patch_games", Mock(return_value=games))
+    steam_fetch = Mock(return_value=[{"status": "success"} for _ in games])
+    pubg_fetch = Mock(return_value={"candidates": 1, "failed": 0})
+    overwatch_fetch = Mock(return_value={"locales": [{}, {}], "failed": 0})
+    monkeypatch.setattr(pipeline, "collect_news", steam_fetch)
+    monkeypatch.setattr(pipeline, "collect_pubg_patch_notes", pubg_fetch)
+    monkeypatch.setattr(pipeline, "collect_overwatch_patch_notes", overwatch_fetch)
+    monkeypatch.setattr(pipeline, "process_patch_detection", Mock())
+    monkeypatch.setattr(pipeline, "sync_game_patches", Mock())
+    monkeypatch.setattr(pipeline, "run_patch_llm_processing", Mock(return_value={"failed": 0}))
+
+    result = pipeline.run_patch_pipeline()
+    assert result["status"] == "success"
+    assert result["collection_targets"] == {
+        "steam": len(games), "pubg": int(578080 in app_ids), "overwatch": 2 * (2357570 in app_ids)
+    }
+    if games:
+        steam_fetch.assert_called_once_with(games, count=20)
+    else:
+        steam_fetch.assert_not_called()
+        pipeline.run_patch_llm_processing.assert_not_called()
+    assert pubg_fetch.call_count == int(578080 in app_ids)
+    assert overwatch_fetch.call_count == int(2357570 in app_ids)
+
+
+def test_subscribed_patch_game_query_deduplicates_and_excludes_unsubscribed(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE games (game_id INTEGER, steam_app_id INTEGER, "
+            "name TEXT, created_at DATETIME, genre TEXT, header_image_url TEXT)"
+        ))
+        connection.execute(text(
+            "CREATE TABLE discord_patch_game_subscriptions (id INTEGER, game_id INTEGER)"
+        ))
+        connection.execute(text(
+            "INSERT INTO games VALUES (1, 2357570, 'Overwatch', NULL, NULL, NULL), "
+            "(2, 578080, 'PUBG', NULL, NULL, NULL)"
+        ))
+        connection.execute(text(
+            "INSERT INTO discord_patch_game_subscriptions VALUES (1, 1), (2, 1)"
+        ))
+    monkeypatch.setattr(storage, "SessionLocal", sessionmaker(bind=engine))
+    assert [g["game_id"] for g in storage.get_subscribed_patch_games()] == [1]
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM discord_patch_game_subscriptions"))
+    assert storage.get_subscribed_patch_games() == []
